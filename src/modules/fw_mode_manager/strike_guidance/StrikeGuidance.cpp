@@ -85,6 +85,17 @@ StrikeGuidance::compute(hrt_abstime now,
 				  && ((now - target.timestamp) < TARGET_TIMEOUT_US);
 	const bool target_valid = target_fresh && target.active;
 
+	// ── 1a. Abandoned designation ────────────────────────────────────────────
+	// Stay inert until strike_manager has cancelled it; a new designation
+	// clears the latch.
+	if (_gave_up) {
+		if (target_valid && (target.designation_id == _gave_up_designation)) {
+			return Output{};
+		}
+
+		_gave_up = false;
+	}
+
 	// ── 1b. EKF reset handling ────────────────────────────────────────────────
 	// Detect a position-reset before trusting target/local_pos together: right
 	// after a reset, target.x/y/z (computed by strike_manager against the OLD
@@ -187,84 +198,23 @@ StrikeGuidance::compute(hrt_abstime now,
 
 	// ─────────────────────────────────────────────────────────────────────────
 	case State::INGRESS: {
-			// Fly to the Initial Point (IP).
-			//
-			// Descent strategy (two-tier):
-			//   A. Well above IP alt (err > INGRESS_DESCENT_THRESH):
-			//      pitch_direct = -DESCENT_PITCH_DEG  (bypasses TECS pitch, ~10-20 m/s sink)
-			//      altitude = NAN, throttle_direct = NAN  (TECS still controls throttle)
-			//   B. Near IP alt (err ≤ INGRESS_DESCENT_THRESH):
-			//      altitude = ip_alt_amsl, pitch_direct = NAN  (TECS altitude hold)
-			//
-			// Lateral: NPFG course toward IP; orbit at IP when altitude not yet met.
+			// Fly straight to the Initial Point (IP) via NPFG + TECS, then
+			// transition to ALIGNMENT on arrival — no orbit, no pitch bypass.
+			// TECS handles climb/descent and airspeed protection cleanly.
 			// ─────────────────────────────────────────────────────────────────────────
 
-			if (alt_error > INGRESS_DESCENT_THRESH) {
-				// Airspeed guard: if approaching VNE, suspend pitch bypass
-				const bool overspeed_risk = airspeed_valid &&
-							    (airspeed_eas > airspeed_max - VNE_MARGIN_MPS);
-
-				if (overspeed_risk) {
-					// Revert to TECS altitude hold at current altitude to bleed speed
-					PX4_WARN("Strike INGRESS: overspeed risk (%.1f m/s) → suspending pitch bypass",
-						 (double)airspeed_eas);
-					out.altitude     = alt_amsl;      // hold current altitude
-					out.pitch_direct = NAN;           // TECS takes over pitch
-					// throttle_direct stays NAN → TECS controls throttle
-
-				} else {
-					// Safe to descend: pitch bypass, reduced throttle.
-					// Descent angle comes from STR_DESCENT_ANG via the target
-					// message; fall back to the built-in default if unset.
-					const float descent = PX4_ISFINITE(target.descent_angle) && (target.descent_angle > 0.01f)
-							      ? target.descent_angle
-							      : radians(DESCENT_PITCH_DEG);
-					out.altitude          = NAN;
-					out.pitch_direct      = -descent;
-					out.throttle_direct   = DESCENT_THROTTLE_FAST;
-				}
-
-			} else {
-				// Near IP altitude: TECS altitude hold, release pitch bypass
+			if (dist_to_ip > WP_ACCEPT_RADIUS) {
+				out.course       = atan2f(ip2d(1) - pos2d(1), ip2d(0) - pos2d(0));
 				out.altitude     = ip_alt_amsl;
 				out.pitch_direct = NAN;
-			}
-
-			if (dist_to_ip > WP_ACCEPT_RADIUS) {
-				// ── A. En-route to IP: fly straight toward it
-				out.course = atan2f(ip2d(1) - pos2d(1), ip2d(0) - pos2d(0));
-
-			} else if (fabsf(alt_error) > ALT_TOLERANCE) {
-				// ── B. At IP, altitude not yet met → CCW orbit
-				if (_ip_orbit_entry_time == 0) {
-					_ip_orbit_entry_time = now;
-					PX4_INFO("Strike: entering IP orbit (alt_err=%.1fm)", (double)alt_error);
-				}
-
-				const float orbit_elapsed = (now - _ip_orbit_entry_time) * 1e-6f;
-
-				if (orbit_elapsed > IP_ORBIT_TIMEOUT_S) {
-					PX4_WARN("Strike: IP orbit timeout (%.0fs, alt_err=%.1fm) → aborting",
-						 (double)orbit_elapsed, (double)alt_error);
-					reset();
-					return Output{};  // valid=false → caller holds altitude
-				}
-
-				out.needs_loiter    = true;
-				out.loiter_center_x = target.ip_x;
-				out.loiter_center_y = target.ip_y;
-				out.loiter_radius   = (PX4_ISFINITE(target.loiter_radius) && target.loiter_radius > 10.f)
-						      ? target.loiter_radius : 80.f;
-				out.course          = NAN;
 
 			} else {
-				// ── C. IP reached at correct altitude → ALIGNMENT
+				const float attack_bearing = atan2f(ahp2d(1) - ip2d(1), ahp2d(0) - ip2d(0));
 				_state = State::ALIGNMENT;
-				_ip_orbit_entry_time = 0;  // reset timer on success
 				out.state_changed = true;
 				PX4_INFO("Strike: IP reached (d=%.0fm alt_err=%.1fm) → ALIGNMENT",
 					 (double)dist_to_ip, (double)alt_error);
-				out.course       = atan2f(ahp2d(1) - ip2d(1), ahp2d(0) - ip2d(0));
+				out.course       = attack_bearing;
 				out.altitude     = ip_alt_amsl;
 				out.pitch_direct = NAN;
 			}
@@ -288,34 +238,36 @@ StrikeGuidance::compute(hrt_abstime now,
 
 			const float elapsed = (now - _alignment_entry_time) * 1e-6f;
 
-			if (dist_to_target <= target.x_kinematic) {
+			// Require the aircraft to actually be on the attack bearing, not just
+			// in dive range: distance alone previously let TERMINAL start with a
+			// real residual course error still uncorrected (see
+			// ALIGNMENT_HEADING_TOLERANCE_DEG's comment in the header). Reusing
+			// out.course here (not re-deriving attack_bearing) since it's the
+			// same value, just assigned above this cycle.
+			const Vector2f ground_vel(local_pos.vx, local_pos.vy);
+			const bool on_attack_heading = (ground_vel.norm() > 1.f)
+						       && (fabsf(matrix::wrap_pi(atan2f(ground_vel(1), ground_vel(0)) - out.course))
+							   < radians(ALIGNMENT_HEADING_TOLERANCE_DEG));
+
+			if ((dist_to_target <= target.x_kinematic) && on_attack_heading) {
 				_state = State::TERMINAL;
 				_alignment_entry_time = 0;   // reset for next use
 				_terminal_entry_time  = now;
 				out.state_changed = true;
-				PX4_INFO("Strike: AHP crossed (d=%.0fm xk=%.0fm) → TERMINAL",
+				PX4_INFO("Strike: AHP crossed and on attack heading (d=%.0fm xk=%.0fm) → TERMINAL",
 					 (double)dist_to_target, (double)target.x_kinematic);
 
 			} else if (elapsed > ALIGNMENT_TIMEOUT_S) {
-				// Geometry failure. Fall back to INGRESS, but bound the number of
-				// retries: reset() would clear the counter and allow the aircraft
-				// to re-fly the IP indefinitely on an unachievable approach.
-				_alignment_entry_time = 0;
-				_ingress_attempts++;
-
-				const uint8_t max_attempts = (target.max_attempts > 0) ? target.max_attempts : 3;
-
-				if (_ingress_attempts >= max_attempts) {
-					PX4_ERR("Strike: ALIGNMENT failed %u times → giving up",
-						(unsigned)_ingress_attempts);
-					reset();
-					return Output{};   // valid=false → caller holds altitude
-				}
-
-				PX4_WARN("Strike: ALIGNMENT timeout (%.0fs) → INGRESS (attempt %u/%u)",
-					 (double)elapsed, (unsigned)_ingress_attempts, (unsigned)max_attempts);
-				_state = State::INGRESS;
-				_ip_orbit_entry_time = 0;
+				// One-shot: a retry here would re-fly the IDENTICAL geometry
+				// (same designation, same IP/AHP - strike_manager does not
+				// recompute on a fallback), so it can only help a genuinely
+				// transient condition, never a structural one, and either way
+				// it was never distinguishing the two - it just repeated the
+				// same failed approach up to STR_MAX_ATTEMPT times before
+				// giving up anyway. One bounded attempt, succeed or cancel.
+				PX4_ERR("Strike: ALIGNMENT failed to align within %.0fs → giving up",
+					(double)elapsed);
+				return giveUp(target.designation_id);
 			}
 
 			break;
@@ -350,6 +302,41 @@ StrikeGuidance::compute(hrt_abstime now,
 				_cpa_horizontal = r2d_now;
 			}
 
+			// ── Miss detection (STR_MISS_ACT) ──────────────────────────────────
+			// PN only ever commands toward reducing the LOS rate; it has no concept
+			// of "I already passed the target". Once the range has grown a clear
+			// margin past the closest point already seen, the aircraft has flown
+			// through/past the intercept and is now receding — left alone, PN keeps
+			// commanding a correction toward an ever-more-distant point forever.
+			//
+			// Flagged here but NOT acted on by returning early: that would hand back
+			// an Output with course/pitch/throttle still at their NAN defaults for
+			// this cycle, i.e. no command at all for one tick. Instead this cycle's
+			// PN output below is still computed and published as normal; _state only
+			// changes for the NEXT compute() call, which dispatches into RECOVERY
+			// through the ordinary switch above and starts the pitch ramp cleanly.
+			const uint8_t miss_action = got_target ? target.miss_action : strike_target_s::MISS_ACTION_ABORT;
+			const bool miss_detected = (miss_action != strike_target_s::MISS_ACTION_DISABLED)
+						   && PX4_ISFINITE(_cpa_3d) && (r3d_now > _cpa_3d + MISS_DETECT_MARGIN_M);
+
+			if (miss_detected && (miss_action == strike_target_s::MISS_ACTION_TERMINATE)) {
+				if (!_terminated) {
+					_terminated = true;
+					out.terminate_vehicle = true;
+					PX4_ERR("Strike: miss detected (closest=%.1fm now=%.1fm) → TERMINATE",
+						(double)_cpa_3d, (double)r3d_now);
+				}
+
+			} else if (miss_detected) {
+				_recovery_pitch_start  = NAN;   // seeded from live attitude below, on RECOVERY entry next cycle
+				_recovery_start_time   = now;
+				_recovery_then_give_up = true;  // don't silently re-attempt on RECOVERY completion
+				_state = State::RECOVERY;
+				out.state_changed = true;
+				PX4_WARN("Strike: miss detected (closest=%.1fm now=%.1fm) → RECOVERY",
+					 (double)_cpa_3d, (double)r3d_now);
+			}
+
 			const float omega2d = (R2d(0) * Rdot2d(1) - R2d(1) * Rdot2d(0)) / (R2d_mag * R2d_mag);
 			const float V2d     = math::max(vel2d.norm(), 1.0f);
 			const float a_horiz = PN_GAIN * V2d * omega2d;
@@ -379,8 +366,8 @@ StrikeGuidance::compute(hrt_abstime now,
 			// This phase commands full throttle with TECS fully bypassed, so
 			// nothing else in the loop limits speed. The INGRESS overspeed guard
 			// above does NOT apply here. Ramp throttle to zero over the last
-			// VNE_MARGIN_MPS, and once past VNE shallow the dive too - throttle
-			// alone cannot arrest a steep descent.
+			// VNE_MARGIN_MPS before STR_DIVE_VNE, without shallowing dive pitch
+			// so the terminal trajectory stays locked onto the target.
 			//
 			// Deliberately NOT airspeed_max (FW_AIRSPD_MAX): that is the normal
 			// cruise ceiling, and a full-throttle TERMINAL dive is expected to
@@ -390,48 +377,59 @@ StrikeGuidance::compute(hrt_abstime now,
 			// dive angle. target.dive_vne (STR_DIVE_VNE) is a dedicated, higher
 			// dive-only ceiling; fall back to airspeed_max only if it was never
 			// set (e.g. an older strike_target publisher).
+			// ── Airspeed & throttle protection ─────────────────────────────────
+			// TECS is bypassed in TERMINAL. Hold STR_DIVE_THR directly and only
+			// ramp throttle down to zero over VNE_MARGIN_MPS before STR_DIVE_VNE.
 			const float dive_vne = (PX4_ISFINITE(target.dive_vne) && target.dive_vne > 1.f)
 					       ? target.dive_vne : airspeed_max;
 
-			float throttle = STRIKE_THROTTLE;
+			float throttle = PX4_ISFINITE(target.dive_throttle)
+					 ? math::constrain(target.dive_throttle, 0.0f, 1.0f) : STRIKE_THROTTLE;
 
-			// Nose-down bound for the dive. Deliberately NOT pitch_lim_min_rad
-			// (FW_P_LIM_MIN) as the primary source: that governs the airframe's
-			// everyday cruise-flight envelope (e.g. -15 deg on the stock
-			// advanced_plane airframes) and was never tuned expecting a full-
-			// power terminal dive to also live inside it - reusing it here
-			// capped every strike to the same shallow angle as a normal
-			// descent. target.dive_pitch_lim (STR_DIVE_PITCH) is a
-			// dedicated, separately-configured dive limit; fall back to
-			// FW_P_LIM_MIN only if it was never set (e.g. an older
-			// strike_target publisher). math::max() of two negative numbers
-			// picks whichever is closer to level, so the VNE shallowing below
-			// can only tighten this further — never loosen past whichever
-			// floor was selected here.
-			const float dive_pitch_lower = (PX4_ISFINITE(target.dive_pitch_lim) && target.dive_pitch_lim > 0.01f)
-						       ? -target.dive_pitch_lim : pitch_lim_min_rad;
-			float pitch_lower = dive_pitch_lower;
-			const float pitch_upper = pitch_lim_max_rad;
+			const float speed_3d  = vel.norm();
+			const float speed_est = (airspeed_valid && PX4_ISFINITE(airspeed_eas) && airspeed_eas > 1.0f)
+						? airspeed_eas : speed_3d;
 
-			if (airspeed_valid && PX4_ISFINITE(dive_vne) && (dive_vne > VNE_MARGIN_MPS)) {
+			if (PX4_ISFINITE(dive_vne) && (dive_vne > VNE_MARGIN_MPS) && PX4_ISFINITE(speed_est)) {
 				const float ramp_start = dive_vne - VNE_MARGIN_MPS;
 
-				if (airspeed_eas > ramp_start) {
-					const float scale = constrain((dive_vne - airspeed_eas) / VNE_MARGIN_MPS, 0.f, 1.f);
-					throttle = STRIKE_THROTTLE * scale;
-
-					if (airspeed_eas > dive_vne) {
-						pitch_lower = math::max(pitch_lower, -radians(DIVE_PITCH_LIMITED_DEG));
-					}
+				if (speed_est > ramp_start) {
+					const float scale = constrain((dive_vne - speed_est) / VNE_MARGIN_MPS, 0.f, 1.f);
+					throttle *= scale;
 				}
 			}
 
-			// Elevation angle: negative when target below → nose down
-			const float pitch = constrain(atan2f(-R(2), R2d_mag), pitch_lower, pitch_upper);
+			// Nose-down bound for the dive (STR_DIVE_PITCH, falling back to FW_P_LIM_MIN).
+			const float pitch_lower = (PX4_ISFINITE(target.dive_pitch_lim) && target.dive_pitch_lim > 0.01f)
+						  ? -target.dive_pitch_lim : pitch_lim_min_rad;
+			const float pitch_upper = pitch_lim_max_rad;
+
+			// ── Vertical guidance: Closed-Loop Flight Path Angle (FPA) control ──
+			const float gamma_cmd    = atan2f(-R(2), R2d_mag);
+			const float gamma_actual = atan2f(-vel(2), math::max(vel2d.norm(), 1.0f));
+			const float fpa_error    = gamma_cmd - gamma_actual;
+			static constexpr float K_FPA = 2.0f;
+
+			// ── Terminal lock zone (1/R singularity protection) ────────────────
+			// Freeze lateral accel & pitch in the final fraction of a second so
+			// 1/R^2 in omega2d and atan2(-Rz, Rh) don't spike right over target.
+			const float V_closing = vel.dot(R) / R_mag;
+
+			if (!_terminal_locked
+			    && ((r3d_now < LOCK_RANGE_3D_M)
+				|| (V_closing > 1.0f && (r3d_now / V_closing) < LOCK_TIME_TO_GO_S))) {
+				_terminal_locked = true;
+			}
+
+			const float a_lat_cmd = (_terminal_locked && PX4_ISFINITE(_held_output.pitch_direct))
+						? _held_output.lateral_acceleration : a_lateral;
+			const float pitch = (_terminal_locked && PX4_ISFINITE(_held_output.pitch_direct))
+					    ? _held_output.pitch_direct
+					    : constrain(gamma_cmd + K_FPA * fpa_error, pitch_lower, pitch_upper);
 
 			// Course = NAN bypasses NPFG; pitch_direct + throttle_direct bypass TECS
 			out.course              = NAN;
-			out.lateral_acceleration = a_lateral;
+			out.lateral_acceleration = a_lat_cmd;
 			out.altitude            = NAN;         // TECS bypassed
 			out.airspeed            = NAN;         // TECS bypassed
 			out.pitch_direct        = pitch;
@@ -442,11 +440,13 @@ StrikeGuidance::compute(hrt_abstime now,
 
 			if (rd_idx != _last_log_rd) {
 				_last_log_rd = rd_idx;
-				const float V_closing = vel.dot(R) / R_mag;
-				PX4_INFO("Strike TERMINAL: Rh=%.0fm Rd=%.0fm Vc=%.1fm/s a_lat=%.2f pitch=%.1fdeg",
+				PX4_INFO("Strike TERMINAL: Rh=%.0fm Rd=%.0fm Spd=%.1fm/s Vc=%.1fm/s Thr=%.2f FPA=%.1f(cmd=%.1f) pitch=%.1fdeg",
 					 (double)R2d_mag, (double)R(2),
+					 (double)speed_est,
 					 (double)V_closing,
-					 (double)a_lateral,
+					 (double)throttle,
+					 (double)degrees(gamma_actual),
+					 (double)degrees(gamma_cmd),
 					 (double)degrees(pitch));
 			}
 
@@ -518,6 +518,16 @@ StrikeGuidance::compute(hrt_abstime now,
 			out.state           = State::RECOVERY;
 
 			if (t >= 1.0f) {
+				if (_recovery_then_give_up) {
+					// Entered here from a detected miss (STR_MISS_ACT=Abort), not from
+					// target-lost/reset-timeout: the target is still valid, so a plain
+					// reset() would drop back to INGRESS and silently re-fly the same
+					// approach. giveUp() latches against that and asks the caller to
+					// cancel the strike, same as a GCS Abort.
+					PX4_INFO("Strike: RECOVERY complete after miss → aborting");
+					return giveUp(target.designation_id);
+				}
+
 				// Ramp complete, hand back to normal altitude hold
 				reset();
 				PX4_INFO("Strike: RECOVERY complete → aborting");
@@ -549,12 +559,11 @@ void StrikeGuidance::reset()
 	// pull-out ramp, and stale reset tracking + _held_output can replay the
 	// previous strike's last setpoint (e.g. a full-throttle dive) on re-entry.
 	_state = State::INGRESS;
-	_ingress_attempts = 0;
 	_last_log_rd = INT_MIN;
 	_alignment_entry_time = 0;
-	_ip_orbit_entry_time  = 0;
 	_recovery_start_time  = 0;
 	_recovery_pitch_start = NAN;
+	_recovery_then_give_up = false;
 	_reset_tracking_init = false;
 	_reset_pending = false;
 	_reset_detected_time = 0;
@@ -562,4 +571,21 @@ void StrikeGuidance::reset()
 	_terminal_entry_time = 0;
 	_cpa_3d = NAN;
 	_cpa_horizontal = NAN;
+	_terminal_locked = false;
+	_terminated = false;
+}
+
+StrikeGuidance::Output StrikeGuidance::giveUp(uint32_t designation_id)
+{
+	// Returning invalid alone was not enough: the designation stayed active,
+	// Commander stayed in STRIKE, and the next cycle restarted INGRESS - so
+	// "giving up" re-flew the same strike forever. give_up asks the caller to
+	// cancel it, and the latch keeps guidance inert until that has happened.
+	reset();
+	_gave_up = true;
+	_gave_up_designation = designation_id;
+
+	Output out{};
+	out.give_up = true;
+	return out;
 }

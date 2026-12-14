@@ -41,3 +41,5 @@ px4_add_module(
 	DEPENDS
 		px4_work_queue
 )
+
+px4_add_unit_gtest(SRC RecoveryAltitudeTest.cpp)

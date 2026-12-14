@@ -17,11 +17,15 @@ float32 x_kinematic     # Horizontal reach of terminal dive [m] — TERMINAL tra
 # Flight-profile parameters, snapshotted from STR_* at designation time so the
 # guidance flies the same numbers the IP/AHP geometry was computed with.
 float32 cruise_speed    # [m/s] commanded EAS during INGRESS/ALIGNMENT (STR_CRUISE_SPD)
-float32 descent_angle   # [rad] nose-down pitch used for the fast INGRESS descent (STR_DESCENT_ANG)
-float32 loiter_radius   # [m] IP holding-orbit radius (STR_LOITER_RAD)
-uint8 max_attempts      # max ALIGNMENT->INGRESS retries before giving up (STR_MAX_ATTEMPT)
+float32 loiter_radius   # [m] IP reference radius for GCS display (STR_LOITER_RAD)
 float32 dive_vne        # [m/s] TERMINAL dive-only overspeed threshold, separate from cruise FW_AIRSPD_MAX (STR_DIVE_VNE)
 float32 dive_pitch_lim  # [rad] TERMINAL dive-only nose-down pitch magnitude, separate from cruise FW_P_LIM_MIN (STR_DIVE_PITCH)
+float32 dive_throttle   # [0..1] TERMINAL dive throttle setpoint (STR_DIVE_THR)
+uint8 miss_action       # action when TERMINAL detects the dive has passed closest approach and is diverging (STR_MISS_ACT)
+
+uint8 MISS_ACTION_DISABLED  = 0  # no automatic action (legacy: PN keeps running on a receding target)
+uint8 MISS_ACTION_ABORT     = 1  # RECOVERY pitch ramp, then cancel the strike (same as a GCS Abort)
+uint8 MISS_ACTION_TERMINATE = 2  # immediate MAV_CMD_DO_FLIGHTTERMINATION, no pitch ramp
 
 # Increments only on a genuine new MAV_CMD_USER_1 STRIKE command. The 10 Hz
 # heartbeat and EKF-reset re-projection republish the SAME value, so Commander

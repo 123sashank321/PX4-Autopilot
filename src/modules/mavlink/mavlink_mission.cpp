@@ -1503,8 +1503,8 @@ MavlinkMissionManager::parse_mavlink_mission_item(const mavlink_mission_item_t *
 			mission_item->params[6] = mavlink_mission_item->z;
 			break;
 
-		case 31010: // MAV_CMD_USER_1
-			mission_item->nav_cmd = (NAV_CMD)31010;
+		case NAV_CMD_STRIKE: // MAV_CMD_USER_1
+			mission_item->nav_cmd = NAV_CMD_STRIKE;
 			// Params 5 and 6 (Lat/Lon) are already handled above by the int_mode check
 			// Param 7 (Alt) is handled by mavlink_mission_item->z assignment above
 			mission_item->params[0] = mavlink_mission_item->param1; // Action (0=Strike, 1=Abort)
@@ -1829,6 +1829,9 @@ MavlinkMissionManager::format_mavlink_mission_item(const struct mission_item_s *
 		case MAV_CMD_NAV_RALLY_POINT:
 			break;
 
+		case NAV_CMD_STRIKE:
+			mavlink_mission_item->param1 = mission_item->params[0]; // Action (0=Strike)
+			break;
 
 		default:
 			return PX4_ERROR;

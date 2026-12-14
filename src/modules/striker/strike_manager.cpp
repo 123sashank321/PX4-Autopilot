@@ -32,6 +32,7 @@
  ****************************************************************************/
 
 #include "strike_manager.h"
+#include "recovery_altitude.hpp"
 #include <lib/geo/geo.h>
 #include <uORB/topics/vehicle_global_position.h>
 
@@ -194,20 +195,28 @@ void StrikeManager::handle_vehicle_command(const vehicle_command_s *vehicle_comm
 
 			// Check if Param 5/6 (Lat/Lon) are provided for a Guided Abort
 			if (fabs(lat) > 0.000001 && fabs(lon) > 0.000001) {
-				// Get current altitude for debugging
-				vehicle_global_position_s global_pos;
-				float current_alt = 0.0f;
+				vehicle_global_position_s global_pos{};
+				float current_alt = NAN;
 
-				if (_global_pos_sub.copy(&global_pos)) {
+				if (_global_pos_sub.copy(&global_pos) && global_pos.alt_valid) {
 					current_alt = global_pos.alt;
 				}
 
-				// Get recovery altitude from parameter
-				float recovery_alt = _param_str_rec_alt.get();
+				home_position_s home{};
+				float home_alt = NAN;
 
-				// Log what QGC sent us
-				//PX4_INFO("ABORT: QGC sent alt=%.2f (param7), Using STR_REC_ALT=%.2f", (double)alt, (double)recovery_alt);
-				PX4_INFO("ABORT: Current vehicle alt=%.2f", (double)current_alt);
+				if (_home_position_sub.copy(&home) && home.valid_alt) {
+					home_alt = home.alt;
+				}
+
+				// STR_REC_ALT is a clearance above the known ground (home and
+				// target), never an absolute altitude: as AMSL, the default 100m
+				// commanded a descent into the ground anywhere above 100m elevation.
+				const float recovery_alt = striker::recovery_altitude(current_alt, home_alt, _target_amsl,
+							   _param_str_rec_alt.get());
+
+				PX4_INFO("ABORT: alt=%.1f home=%.1f target=%.1f -> recovery %.1f AMSL",
+					 (double)current_alt, (double)home_alt, (double)_target_amsl, (double)recovery_alt);
 
 				// Send Reposition Command
 				vehicle_command_s reposition_cmd{};
@@ -226,8 +235,6 @@ void StrikeManager::handle_vehicle_command(const vehicle_command_s *vehicle_comm
 				vcmd_pub.publish(reposition_cmd);
 
 				mavlink_log_info(&_mavlink_log_pub, "ABORTED: Repositioning to %.5f, %.5f @ %.0fm AMSL", lat, lon, (double)recovery_alt);
-				PX4_INFO("ABORT: Commanded DO_REPOSITION with alt=%.2f AMSL", (double)recovery_alt);
-				//PX4_INFO("ABORT: Expected climb from %.2f to %.2f", (double)current_alt, (double)recovery_alt);
 			}
 
 		} else { // STRIKE
@@ -248,6 +255,11 @@ void StrikeManager::handle_vehicle_command(const vehicle_command_s *vehicle_comm
 				mavlink_log_critical(&_mavlink_log_pub, "Strike rejected: not in fixed-wing flight");
 				PX4_WARN("Strike rejected: vehicle_type=%u in_transition=%d",
 					 (unsigned)_vehicle_status.vehicle_type, (int)_vehicle_status.in_transition_mode);
+
+			} else if (target_above_vehicle(lat, lon, alt)) {
+				send_command_ack(*vehicle_command, vehicle_command_ack_s::VEHICLE_CMD_RESULT_DENIED);
+				mavlink_log_critical(&_mavlink_log_pub, "Strike rejected: target %.0fm AMSL is above vehicle",
+						     static_cast<double>(alt));
 
 			} else if (global_to_local(lat, lon, alt, target_ned)) {
 				// Snapshot vehicle NED position at command reception time
@@ -276,6 +288,7 @@ void StrikeManager::handle_vehicle_command(const vehicle_command_s *vehicle_comm
 				_target_lat = lat;
 				_target_lon = lon;
 				_target_alt = alt;
+				_target_amsl = (local_pos.timestamp != 0) ? local_pos.ref_alt - target_ned(2) : NAN;
 				_last_xy_reset = local_pos.xy_reset_counter;
 				_last_z_reset  = local_pos.z_reset_counter;
 
@@ -345,14 +358,29 @@ bool StrikeManager::global_to_local(double lat, double lon, float alt, matrix::V
 	float x, y;
 	map_ref.project(lat, lon, x, y);
 
-	// alt = 0 is the common "ground strike, altitude omitted" case from a GCS.
+	// alt = 0 (or NaN) is the common "ground strike, altitude omitted" case from a GCS.
 	// Treat it as the local origin altitude so NED z = 0, rather than several
 	// hundred metres underground (which would saturate the terminal pitch).
-	const float target_amsl = (alt < 1.0f) ? local_pos.ref_alt : alt;
+	// NaN fails every comparison, so it must be caught explicitly.
+	const float target_amsl = (!PX4_ISFINITE(alt) || alt < 1.0f) ? local_pos.ref_alt : alt;
 	const float z = -(target_amsl - local_pos.ref_alt);
 
 	ned = matrix::Vector3f(x, y, z);
 	return true;
+}
+
+bool StrikeManager::target_above_vehicle(double lat, double lon, float alt)
+{
+	vehicle_local_position_s local_pos;
+	matrix::Vector3f target_ned;
+
+	if (!_local_pos_sub.copy(&local_pos) || !PX4_ISFINITE(local_pos.z)
+	    || !global_to_local(lat, lon, alt, target_ned)) {
+		return false; // let global_to_local's own failure path report it
+	}
+
+	// NED: smaller z is higher
+	return target_ned(2) <= local_pos.z;
 }
 
 void StrikeManager::compute_geometry(const matrix::Vector3f &target_ned,
@@ -362,16 +390,18 @@ void StrikeManager::compute_geometry(const matrix::Vector3f &target_ned,
 	// --- Parameters ---
 	const float ip_alt_agl  = _param_str_ip_alt.get();                    // [m] AGL
 	const float dive_ang    = math::radians(_param_str_dive_ang.get());   // [rad]
-	const float settle_t    = _param_str_settle_t.get();                  // [s]
 	const float cruise_spd  = _param_str_cruise_spd.get();               // [m/s]
 
 	// --- Horizontal dive reach (fixed by target geometry) ---
 	const float x_kinematic = ip_alt_agl / tanf(math::max(dive_ang, 0.01f));
 
-	// --- Settle buffer (standoff for ALIGNMENT bearing lock) ---
-	// Fast descent is handled in StrikeGuidance via height_rate setpoint,
-	// so IP distance stays compact regardless of current altitude.
-	const float x_buffer    = cruise_spd * settle_t;
+	// --- Alignment standoff (room for ALIGNMENT to straighten onto the
+	// attack bearing before TERMINAL may start) ---
+	// A direct distance (STR_ALIGN_DIST), not speed*time: the aircraft isn't
+	// guaranteed to actually be flying at STR_CRUISE_SPD the whole leg (e.g.
+	// INGRESS's fast-descent sub-phase bypasses TECS and ignores it), so
+	// deriving a distance from an assumed speed was only ever approximate.
+	const float x_buffer    = _param_str_align_dist.get();
 	const float x_ip_total  = x_kinematic + x_buffer;
 
 	PX4_INFO("Geometry: xk=%.0fm x_buf=%.0fm total_IP=%.0fm",
@@ -408,14 +438,15 @@ void StrikeManager::compute_geometry(const matrix::Vector3f &target_ned,
 	msg.x_kinematic = x_kinematic;
 
 	// Snapshot the flight profile so the guidance flies the same numbers this
-	// geometry was computed with. x_buffer above assumes the vehicle actually
-	// cruises at STR_CRUISE_SPD, which only holds if it is commanded.
+	// geometry was computed with. cruise_speed itself only holds if it is
+	// actually commanded in INGRESS/ALIGNMENT (see StrikeGuidance) — it no
+	// longer feeds into x_buffer above, which is STR_ALIGN_DIST directly.
 	msg.cruise_speed  = cruise_spd;
-	msg.descent_angle = math::radians(_param_str_descent_ang.get());
 	msg.loiter_radius = _param_str_loiter_rad.get();
-	msg.max_attempts  = static_cast<uint8_t>(_param_str_max_attempt.get());
 	msg.dive_vne       = _param_str_dive_vne.get();
 	msg.dive_pitch_lim = math::radians(_param_str_dive_pitch_lim.get());
+	msg.dive_throttle  = math::constrain(_param_str_dive_thr.get(), 0.0f, 1.0f);
+	msg.miss_action    = static_cast<uint8_t>(_param_str_miss_action.get());
 }
 
 

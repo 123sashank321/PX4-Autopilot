@@ -169,6 +169,7 @@ FixedWingModeManager::airspeed_poll()
 		    && airspeed_validated.airspeed_source != airspeed_validated_s::SOURCE_SYNTHETIC) {
 
 			_airspeed_eas = airspeed_validated.calibrated_airspeed_m_s;
+			_time_airspeed_last_valid = airspeed_validated.timestamp;
 		}
 	}
 
@@ -2787,30 +2788,54 @@ FixedWingModeManager::control_strike()
 		_strike_hold_altitude = _current_altitude;
 	}
 
+	// Guidance gave up (IP orbit stalled, or ALIGNMENT retries exhausted). Only
+	// striker can end the strike, so send it the same plain cancel a GCS would
+	// (Abort, no recovery point); Commander then restores the interrupted mode,
+	// e.g. resumes the mission. Addressed to ourselves so MAVLink doesn't
+	// forward it.
+	if (out.give_up) {
+		vehicle_command_s cancel{};
+		cancel.command = 31010; // MAV_CMD_USER_1, handled by striker
+		cancel.param1 = 1.f;    // Abort
+		cancel.param5 = 0.0;
+		cancel.param6 = 0.0;
+		cancel.param7 = NAN;
+		cancel.target_system = _vehicle_status.system_id;
+		cancel.target_component = _vehicle_status.component_id;
+		cancel.source_system = _vehicle_status.system_id;
+		cancel.source_component = _vehicle_status.component_id;
+		cancel.from_external = false;
+		cancel.timestamp = now;
+		_strike_cancel_pub.publish(cancel);
+
+		mavlink_log_critical(&_strike_mavlink_log_pub, "[Strike] Guidance gave up, strike cancelled");
+	}
+
+	// STR_MISS_ACT=Terminate: guidance detected a miss and asks for an immediate,
+	// no-ramp flight termination rather than the graceful RECOVERY pull-up. This
+	// is PX4's standard termination command, addressed to ourselves like the
+	// cancel above; Commander (VEHICLE_CMD_DO_FLIGHTTERMINATION handling) does
+	// the actual NAVIGATION_STATE_TERMINATION switch once armed.
+	if (out.terminate_vehicle) {
+		vehicle_command_s terminate{};
+		terminate.command = vehicle_command_s::VEHICLE_CMD_DO_FLIGHTTERMINATION;
+		terminate.param1 = 1.f; // trigger real termination
+		terminate.target_system = _vehicle_status.system_id;
+		terminate.target_component = _vehicle_status.component_id;
+		terminate.source_system = _vehicle_status.system_id;
+		terminate.source_component = _vehicle_status.component_id;
+		terminate.from_external = false;
+		terminate.timestamp = now;
+		_strike_cancel_pub.publish(terminate);
+
+		mavlink_log_emergency(&_strike_mavlink_log_pub, "[Strike] Miss detected, STR_MISS_ACT=Terminate");
+	}
+
 	// ── Lateral setpoint ─────────────────────────────────────────────────────
 	fixed_wing_lateral_setpoint_s lat_sp{empty_lateral_control_setpoint};
 	lat_sp.timestamp = now;
-
-	if (out.needs_loiter) {
-		// INGRESS IP orbit: delegate to NPFG for wind compensation
-		const matrix::Vector2f ip_local(out.loiter_center_x, out.loiter_center_y);
-		const matrix::Vector2f vehicle_pos(_local_pos.x, _local_pos.y);
-		const matrix::Vector2f ground_speed(_local_pos.vx, _local_pos.vy);
-
-		const DirectionalGuidanceOutput npfg_out = navigateLoiter(
-			ip_local, vehicle_pos,
-			out.loiter_radius,   // STR_LOITER_RAD, carried in the target message
-			true, // CCW
-			ground_speed, _wind_vel);
-
-		lat_sp.course               = npfg_out.course_setpoint;
-		lat_sp.lateral_acceleration = npfg_out.lateral_acceleration_feedforward;
-
-	} else {
-		lat_sp.course               = out.course;
-		lat_sp.lateral_acceleration = out.lateral_acceleration;
-	}
-
+	lat_sp.course               = out.course;
+	lat_sp.lateral_acceleration = out.lateral_acceleration;
 	_lateral_ctrl_sp_pub.publish(lat_sp);
 
 	// ── Longitudinal setpoint ─────────────────────────────────────────────────
@@ -2826,6 +2851,10 @@ FixedWingModeManager::control_strike()
 		.throttle_direct     = out.throttle_direct
 	};
 	_longitudinal_ctrl_sp_pub.publish(long_sp);
+
+	if (out.valid) {
+		publish_strike_status(now, out.state);
+	}
 
 	// ── MAVLink GCS status text on phase transitions ──────────────────────────
 	if (out.state_changed) {
@@ -2847,6 +2876,34 @@ FixedWingModeManager::control_strike()
 	_spoilers_setpoint = 0.0f;
 }
 
+void
+FixedWingModeManager::publish_strike_status(const hrt_abstime now, StrikeGuidance::State state)
+{
+	const uint8_t phase = static_cast<uint8_t>(state);
+
+	// 10 Hz is plenty for the GCS stream; publish immediately on a phase change
+	if ((phase == _strike_status_last_phase) && (now - _strike_status_last_pub < 100_ms)) {
+		return;
+	}
+
+	strike_target_s target{};
+
+	if (!_strike_target_sub.copy(&target) || !target.active || !_global_local_proj_ref.isInitialized()) {
+		return;
+	}
+
+	// strike_target is in the vehicle_local_position frame, the same EKF reference as the projection
+	strike_status_s status{};
+	status.timestamp = now;
+	status.phase = phase;
+	_global_local_proj_ref.reproject(target.ip_x, target.ip_y, status.ip_lat, status.ip_lon);
+	_global_local_proj_ref.reproject(target.ahp_x, target.ahp_y, status.ahp_lat, status.ahp_lon);
+	status.ip_orbit_radius_m = target.loiter_radius;
+	_strike_status_pub.publish(status);
+
+	_strike_status_last_pub = now;
+	_strike_status_last_phase = phase;
+}
 
 extern "C" __EXPORT int fw_mode_manager_main(int argc, char *argv[])
 {

@@ -209,6 +209,7 @@ set(msg_files
 	SensorsStatusImu.msg
 	SensorUwb.msg
 	SensorAirflow.msg
+	StrikeStatus.msg
 	StrikeTarget.msg
 	SystemPower.msg
 	TakeoffStatus.msg

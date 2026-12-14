@@ -83,7 +83,7 @@ public:
 	// whatever airspeed_max/pitch_lim_min_rad the test uses — matches the
 	// pre-STR_DIVE_VNE/STR_DIVE_PITCH behavior for tests that don't care.
 	strike_target_s publishTarget(hrt_abstime timestamp, bool active = true, uint32_t designation_id = 1,
-				      float dive_vne = 0.f, float dive_pitch_lim = 0.f)
+				      float dive_vne = 0.f, float dive_pitch_lim = 0.f, float dive_throttle = 1.0f)
 	{
 		strike_target_s target{};
 		target.timestamp = timestamp;
@@ -101,11 +101,10 @@ public:
 		target.ahp_z = -100.f;
 		target.x_kinematic = 100.f;
 		target.cruise_speed = 15.f;
-		target.descent_angle = radians(10.f);
 		target.loiter_radius = 80.f;
-		target.max_attempts = 3;
 		target.dive_vne = dive_vne;
 		target.dive_pitch_lim = dive_pitch_lim;
+		target.dive_throttle = dive_throttle;
 		_target_pub.publish(target);
 		return target;
 	}
@@ -146,8 +145,10 @@ TEST_F(StrikeGuidanceTest, AlignmentTransitionsToTerminalWithinKinematicRange)
 	auto out = compute(START_TIME, pos_at_ip);
 	ASSERT_EQ(out.state, StrikeGuidance::State::ALIGNMENT);
 
-	// Now within x_kinematic (100m) of the target (at origin).
-	const auto pos_near_target = makePos(50.f, 0.f, -100.f);
+	// Now within x_kinematic (100m) of the target (at origin), flying on the
+	// attack bearing (due South here, matching IP->AHP): on_attack_heading
+	// needs a real ground velocity to evaluate, not just position.
+	const auto pos_near_target = makePos(50.f, 0.f, -100.f, -15.f, 0.f);
 	out = compute(START_TIME + 1000, pos_near_target);
 
 	EXPECT_TRUE(out.valid);
@@ -162,9 +163,10 @@ TEST_F(StrikeGuidanceTest, TerminalPitchNeverExceedsConfiguredNoseDownLimit)
 	publishTarget(START_TIME);
 	_pitch_lim_min_rad = radians(-10.f); // tight nose-down limit, well inside the old hardcoded 45 deg
 
-	// Force TERMINAL: at the IP, then within kinematic range.
+	// Force TERMINAL: at the IP, then within kinematic range and on the
+	// attack bearing (on_attack_heading needs real ground velocity).
 	compute(START_TIME, makePos(500.f, 0.f, -100.f));
-	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f));
+	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f, -15.f, 0.f));
 	ASSERT_EQ(out.state, StrikeGuidance::State::TERMINAL);
 
 	// Target is far below (z=0, i.e. at/above the vehicle's -100m alt is
@@ -181,7 +183,7 @@ TEST_F(StrikeGuidanceTest, TerminalPitchNeverExceedsConfiguredNoseUpLimit)
 	_pitch_lim_max_rad = radians(8.f); // tight nose-up limit
 
 	compute(START_TIME, makePos(500.f, 0.f, -100.f));
-	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f));
+	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f, -15.f, 0.f));
 	ASSERT_EQ(out.state, StrikeGuidance::State::TERMINAL);
 
 	// Vehicle below the target -> elevation angle wants to be positive (nose up).
@@ -196,7 +198,7 @@ TEST_F(StrikeGuidanceTest, TerminalLateralAccelNeverExceedsConfiguredRollLimit)
 	_roll_lim_rad = radians(20.f); // tight roll limit, well inside the old hardcoded 60 deg
 
 	compute(START_TIME, makePos(500.f, 0.f, -100.f));
-	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f));
+	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f, -15.f, 0.f));
 	ASSERT_EQ(out.state, StrikeGuidance::State::TERMINAL);
 
 	// Large cross-track offset + lateral velocity -> large line-of-sight rate.
@@ -222,7 +224,7 @@ TEST_F(StrikeGuidanceTest, TerminalDiveNotShallowedByCruiseAirspeedMaxAlone)
 	_pitch_lim_min_rad = radians(-45.f); // wide open, isolate the VNE effect specifically
 
 	compute(START_TIME, makePos(500.f, 0.f, -100.f));
-	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f),
+	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f, -15.f, 0.f),
 			   0.f, true, /*airspeed_eas=*/15.f, /*airspeed_max=*/20.f);
 	ASSERT_EQ(out.state, StrikeGuidance::State::TERMINAL);
 
@@ -236,15 +238,15 @@ TEST_F(StrikeGuidanceTest, TerminalDiveNotShallowedByCruiseAirspeedMaxAlone)
 	EXPECT_LT(out.pitch_direct, radians(-15.f));
 }
 
-TEST_F(StrikeGuidanceTest, TerminalDiveStillShallowsPastDiveVne)
+TEST_F(StrikeGuidanceTest, TerminalDiveCutsThrottlePastDiveVneWithoutShallowingPitch)
 {
-	// The protection itself must still work once genuinely past the dive's
-	// own VNE, not just be disabled outright.
+	// Past STR_DIVE_VNE, throttle is cut to zero, but dive pitch is NOT
+	// shallowed to -15 deg so the aircraft stays pointed at the target.
 	publishTarget(START_TIME, true, 1, /*dive_vne=*/35.f);
 	_pitch_lim_min_rad = radians(-45.f);
 
 	compute(START_TIME, makePos(500.f, 0.f, -100.f));
-	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f),
+	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f, -15.f, 0.f),
 			   0.f, true, /*airspeed_eas=*/15.f, /*airspeed_max=*/20.f);
 	ASSERT_EQ(out.state, StrikeGuidance::State::TERMINAL);
 
@@ -252,7 +254,8 @@ TEST_F(StrikeGuidanceTest, TerminalDiveStillShallowsPastDiveVne)
 	out = compute(START_TIME + 2000, makePos(20.f, 0.f, -500.f),
 		      0.f, true, /*airspeed_eas=*/40.f, /*airspeed_max=*/20.f);
 
-	EXPECT_NEAR(out.pitch_direct, radians(-15.f), 1e-3f);
+	EXPECT_NEAR(out.throttle_direct, 0.f, 1e-4f);
+	EXPECT_LT(out.pitch_direct, radians(-15.f));
 }
 
 // ── Regression: TERMINAL's steady-state nose-down bound must use
@@ -273,7 +276,7 @@ TEST_F(StrikeGuidanceTest, TerminalDiveNotShallowedByCruisePitchLimitAlone)
 	_pitch_lim_min_rad = radians(-15.f);
 
 	compute(START_TIME, makePos(500.f, 0.f, -100.f));
-	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f));
+	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f, -15.f, 0.f));
 	ASSERT_EQ(out.state, StrikeGuidance::State::TERMINAL);
 
 	// Vehicle high above and close to the target -> geometry demands a very
@@ -294,12 +297,25 @@ TEST_F(StrikeGuidanceTest, TerminalDiveFallsBackToCruisePitchLimitWhenUnset)
 	_pitch_lim_min_rad = radians(-15.f);
 
 	compute(START_TIME, makePos(500.f, 0.f, -100.f));
-	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f));
+	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f, -15.f, 0.f));
 	ASSERT_EQ(out.state, StrikeGuidance::State::TERMINAL);
 
 	out = compute(START_TIME + 2000, makePos(20.f, 0.f, -500.f));
 
 	EXPECT_GE(out.pitch_direct, radians(-15.f) - 1e-4f);
+}
+
+TEST_F(StrikeGuidanceTest, TerminalDiveThrottleConfigurable)
+{
+	// Custom dive throttle (e.g. 0.75 for quadtailsitter) must be commanded in TERMINAL
+	publishTarget(START_TIME, true, 1, 0.f, 0.f, /*dive_throttle=*/0.75f);
+
+	compute(START_TIME, makePos(500.f, 0.f, -100.f));
+	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f, -15.f, 0.f));
+	ASSERT_EQ(out.state, StrikeGuidance::State::TERMINAL);
+
+	out = compute(START_TIME + 2000, makePos(40.f, 0.f, -100.f, -15.f, 0.f));
+	EXPECT_NEAR(out.throttle_direct, 0.75f, 1e-3f);
 }
 
 // ── Fix 2: RECOVERY altitude floor should prefer target elevation over the
@@ -327,9 +343,7 @@ TEST_F(StrikeGuidanceTest, RecoveryUsesTargetElevationWhenNoRangefinder)
 	target.ahp_z = -320.f;
 	target.x_kinematic = 100.f;
 	target.cruise_speed = 15.f;
-	target.descent_angle = radians(10.f);
 	target.loiter_radius = 80.f;
-	target.max_attempts = 3;
 	_target_pub.publish(target);
 
 	hrt_abstime t = START_TIME;
@@ -340,7 +354,7 @@ TEST_F(StrikeGuidanceTest, RecoveryUsesTargetElevationWhenNoRangefinder)
 	ASSERT_EQ(out.state, StrikeGuidance::State::ALIGNMENT);
 
 	t += 1000;
-	out = compute(t, makePos(50.f, 0.f, -270.f)); // within x_kinematic of the target
+	out = compute(t, makePos(50.f, 0.f, -270.f, -15.f, 0.f)); // within x_kinematic, on attack heading
 	ASSERT_EQ(out.state, StrikeGuidance::State::TERMINAL);
 
 	// Let the target go stale (stop republishing, advance past
@@ -403,7 +417,7 @@ TEST_F(StrikeGuidanceTest, ResetHoldTimesOutIntoRecoveryFromTerminal)
 
 	// Drive into TERMINAL.
 	compute(START_TIME, makePos(500.f, 0.f, -100.f));
-	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f));
+	auto out = compute(START_TIME + 1000, makePos(50.f, 0.f, -100.f, -15.f, 0.f));
 	ASSERT_EQ(out.state, StrikeGuidance::State::TERMINAL);
 
 	// Detect a reset.
@@ -431,33 +445,46 @@ TEST_F(StrikeGuidanceTest, StaleTargetIsTreatedAsInvalid)
 	EXPECT_EQ(out.state, StrikeGuidance::State::INGRESS);
 }
 
-TEST_F(StrikeGuidanceTest, AlignmentTimeoutRetriesAreBoundedByMaxAttempts)
+TEST_F(StrikeGuidanceTest, AlignmentTimeoutGivesUpAfterOneAttempt)
 {
+	// One-shot: ALIGNMENT gets exactly one window to align. A retry here would
+	// re-fly the IDENTICAL geometry (strike_manager does not recompute on a
+	// fallback), so it could only ever help a transient condition, never a
+	// structural one — a timeout now cancels the strike directly, no INGRESS
+	// fallback, no attempt counter.
 	strike_target_s target = publishTarget(START_TIME);
-	target.max_attempts = 2;
-	_target_pub.publish(target);
 
 	hrt_abstime t = START_TIME;
+	StrikeGuidance::Output out{};
 
-	// Enter ALIGNMENT.
-	auto out = compute(t, makePos(500.f, 0.f, -100.f));
+	auto step = [&](const vehicle_local_position_s & pos) {
+		target.timestamp = t;
+		_target_pub.publish(target);
+		out = compute(t, pos);
+	};
+
+	// Reach the IP on altitude -> ALIGNMENT, then never get near/aligned with
+	// the target so ALIGNMENT times out (60s). Re-publish with a fresh
+	// timestamp each step; a stale one would read as "no target" and prove
+	// nothing about the timeout specifically.
+	step(makePos(500.f, 0.f, -100.f));
 	ASSERT_EQ(out.state, StrikeGuidance::State::ALIGNMENT);
+	t += 1'000'000;
+	step(makePos(500.f, 1000.f, -100.f));
+	t += 61'000'000;
+	step(makePos(500.f, 1000.f, -100.f));
 
-	// Keep re-publishing so the target never goes stale across the 60s
-	// ALIGNMENT_TIMEOUT_S, while never actually reaching the target (stay far
-	// from it) so ALIGNMENT keeps timing out and retrying.
-	for (int attempt = 0; attempt < 2; attempt++) {
-		t += 1'000'000; // 1s
-		_target_pub.publish(target);
-		out = compute(t, makePos(500.f, 1000.f, -100.f)); // never near target
-		t += 61'000'000; // exceed ALIGNMENT_TIMEOUT_S (60s)
-		_target_pub.publish(target);
-		out = compute(t, makePos(500.f, 1000.f, -100.f));
-	}
-
-	// After max_attempts (2) exhausted, guidance gives up: reset() + invalid.
+	// Guidance gives up on the very first timeout: reset() + invalid, and
+	// asks the caller to cancel the strike -- no second attempt.
 	EXPECT_FALSE(out.valid);
+	EXPECT_TRUE(out.give_up);
 	EXPECT_EQ(out.state, StrikeGuidance::State::INGRESS);
+
+	// Still the same designation: stays inert rather than re-flying it.
+	t += 1'000'000;
+	step(makePos(500.f, 0.f, -100.f));
+	EXPECT_FALSE(out.valid);
+	EXPECT_FALSE(out.give_up);
 }
 
 TEST_F(StrikeGuidanceTest, InvalidLocalPositionHoldsRatherThanCommandsGarbage)
@@ -481,7 +508,8 @@ static void reachTerminal(StrikeGuidanceTest &f, hrt_abstime &t, uint32_t design
 	f.compute(t, f.makePos(500.f, 0.f, -100.f));   // at IP, on altitude -> ALIGNMENT
 	t += 100'000;
 	f.publishTarget(t, true, designation_id);
-	f.compute(t, f.makePos(90.f, 0.f, -100.f));    // inside x_kinematic -> TERMINAL
+	// inside x_kinematic, on attack heading -> TERMINAL
+	f.compute(t, f.makePos(90.f, 0.f, -100.f, -15.f, 0.f));
 }
 
 TEST_F(StrikeGuidanceTest, ResetAfterInterruptedTerminalRestartsAtIngress)
@@ -560,4 +588,61 @@ TEST_F(StrikeGuidanceTest, RecoveryFromPositionLossRampsEvenAfterEarlierRecovery
 
 	EXPECT_EQ(_guidance.currentState(), StrikeGuidance::State::RECOVERY);
 	EXPECT_NEAR(math::degrees(out.pitch_direct), -40.f, 1.f);   // ramp starts at live attitude
+}
+
+TEST_F(StrikeGuidanceTest, IpReachedTransitionsToAlignmentRegardlessOfAltitude)
+{
+	// No orbit: arriving at the IP triggers ALIGNMENT even if the altitude
+	// is off. TECS continues working the altitude during ALIGNMENT.
+	publishTarget(START_TIME);
+	auto out = compute(START_TIME, makePos(500.f, 0.f, -50.f)); // at IP, 50m low
+	EXPECT_EQ(out.state, StrikeGuidance::State::ALIGNMENT);
+	EXPECT_TRUE(out.state_changed);
+	EXPECT_NEAR(out.altitude, 100.f, 0.01f); // still commanding IP altitude via TECS
+}
+
+TEST_F(StrikeGuidanceTest, EnRouteDescentUsesTecs)
+{
+	publishTarget(START_TIME);
+	const auto out = compute(START_TIME, makePos(-1000.f, 0.f, -400.f)); // far and 300m high
+
+	EXPECT_EQ(out.state, StrikeGuidance::State::INGRESS);
+	EXPECT_NEAR(out.altitude, 100.f, 0.01f);
+	EXPECT_FALSE(PX4_ISFINITE(out.pitch_direct));
+}
+
+TEST_F(StrikeGuidanceTest, IpArrivalTransitionsToAlignmentEvenWhenFarOffAltitude)
+{
+	// High-altitude target. Aircraft arrives at the IP horizontally but still
+	// hundreds of meters below IP altitude. Without an orbit, INGRESS
+	// transitions to ALIGNMENT immediately — TECS continues the climb there.
+	strike_target_s target = publishTarget(START_TIME);
+	target.z = -1500.f;
+	target.ip_z = -1600.f;
+	target.ahp_z = -1600.f;
+	target.timestamp = START_TIME;
+	_target_pub.publish(target);
+
+	auto out = compute(START_TIME, makePos(500.f, 0.f, -100.f));
+	EXPECT_EQ(out.state, StrikeGuidance::State::ALIGNMENT);
+	EXPECT_TRUE(out.state_changed);
+	EXPECT_FALSE(out.give_up);
+}
+
+TEST_F(StrikeGuidanceTest, IngressFliesThroughIpWithoutOrbiting)
+{
+	// INGRESS must fly straight through the IP with no loiter, regardless of
+	// altitude offset. This verifies the no-orbit flythrough design: at the
+	// IP the aircraft transitions to ALIGNMENT in one step.
+	publishTarget(START_TIME);
+
+	// Far from IP: still in INGRESS
+	auto out = compute(START_TIME, makePos(-500.f, 0.f, -50.f));
+	EXPECT_EQ(out.state, StrikeGuidance::State::INGRESS);
+	EXPECT_TRUE(PX4_ISFINITE(out.course)); // course to IP
+
+	// At the IP, 50m low: transitions to ALIGNMENT immediately
+	out = compute(START_TIME + 1'000'000, makePos(500.f, 0.f, -50.f));
+	EXPECT_EQ(out.state, StrikeGuidance::State::ALIGNMENT);
+	EXPECT_TRUE(out.state_changed);
 }

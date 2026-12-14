@@ -6,9 +6,12 @@
  */
 
 /**
- * Strike Recovery Altitude
+ * Strike Recovery Clearance
  *
- * Altitude (AMSL) to climb to during a Guided Abort before returning to home/loiter point.
+ * Height a Guided Abort climbs to above the higher of home and the most recent
+ * strike target. An abort never descends: if the vehicle is already higher, it
+ * holds its current altitude. PX4 has no terrain data, so terrain elsewhere on
+ * the recovery leg is not accounted for.
  *
  * @unit m
  * @min 10
@@ -50,25 +53,36 @@ PARAM_DEFINE_FLOAT(STR_IP_ALT, 100.0f);
 PARAM_DEFINE_FLOAT(STR_DIVE_ANG, 20.0f);
 
 /**
- * Strike Approach Settle Time
+ * Strike Alignment Standoff Distance
  *
- * Time the aircraft flies from Initial Point toward the AHP on the attack
- * bearing. x_buffer = STR_CRUISE_SPD * STR_SETTLE_T gives standoff buffer.
+ * Extra distance placed between AHP and the Initial Point, beyond x_kinematic,
+ * reserved for the ALIGNMENT leg to actually straighten onto the attack
+ * bearing before TERMINAL may start (see STR_MISS_ACT / the ALIGNMENT-heading
+ * check in StrikeGuidance). x_buffer = STR_ALIGN_DIST directly, in meters.
  *
- * @unit s
- * @min 1
- * @max 30
- * @decimal 1
- * @increment 0.5
+ * Previously computed as STR_CRUISE_SPD * STR_SETTLE_T (a settle TIME
+ * converted to distance via an assumed speed). That assumed speed is not
+ * always what the aircraft actually flies — e.g. INGRESS's fast-descent
+ * sub-phase bypasses TECS entirely and does not track STR_CRUISE_SPD at all
+ * — so the resulting distance was only ever an approximation. Setting the
+ * distance directly removes that indirection; STR_SETTLE_T is gone.
+ *
+ * @unit m
+ * @min 15
+ * @max 300
+ * @decimal 0
+ * @increment 5
  * @group Striker
  */
-PARAM_DEFINE_FLOAT(STR_SETTLE_T, 3.0f);
+PARAM_DEFINE_FLOAT(STR_ALIGN_DIST, 80.0f);
 
 /**
- * Strike Approach Cruise Speed (geometry only)
+ * Strike Approach Cruise Speed
  *
- * Used only for computing x_buffer = STR_CRUISE_SPD * STR_SETTLE_T.
- * Does not command airspeed directly (TECS handles that).
+ * Commanded equivalent airspeed during INGRESS (except its fast-descent
+ * sub-phase, where pitch and throttle are both commanded directly and TECS
+ * — and therefore this setpoint — is bypassed) and ALIGNMENT. TECS tracks
+ * this as a real setpoint, it is not geometry-only.
  *
  * @unit m/s
  * @min 5
@@ -80,30 +94,10 @@ PARAM_DEFINE_FLOAT(STR_SETTLE_T, 3.0f);
 PARAM_DEFINE_FLOAT(STR_CRUISE_SPD, 15.0f);
 
 /**
- * Strike Ingress Descent Angle
+ * Strike IP Reference Radius
  *
- * Expected TECS descent slope during Ingress. Used to compute how far back
- * the IP must be placed so the aircraft descends to STR_IP_ALT before it
- * arrives at the IP — avoiding a long loiter.
- *   x_descent = (current_alt_AGL - STR_IP_ALT) / tan(STR_DESCENT_ANG)
- *   IP placed at x_kinematic + max(x_buffer, x_descent) from target.
- *
- * @unit deg
- * @min 3
- * @max 30
- * @decimal 1
- * @increment 1
- * @group Striker
- */
-PARAM_DEFINE_FLOAT(STR_DESCENT_ANG, 10.0f);
-
-/**
- * Strike IP Loiter Radius
- *
- * Radius of the holding orbit flown over the Initial Point while the aircraft
- * descends to STR_IP_ALT. Was previously hard-coded to 150 m in
- * StrikeGuidance, which is far larger than a small airframe's minimum turn
- * radius and pushed the orbit well outside the planned approach corridor.
+ * Reference radius sent to QGC for the IP map circle display. No longer
+ * controls an orbit — INGRESS flies straight through the IP into ALIGNMENT.
  *
  * @unit m
  * @min 20
@@ -113,19 +107,6 @@ PARAM_DEFINE_FLOAT(STR_DESCENT_ANG, 10.0f);
  * @group Striker
  */
 PARAM_DEFINE_FLOAT(STR_LOITER_RAD, 80.0f);
-
-/**
- * Strike Maximum Ingress Attempts
- *
- * Number of times the guidance may fall back from ALIGNMENT to INGRESS after
- * an alignment timeout before giving up. Without a limit the aircraft can
- * re-fly the IP indefinitely when the approach geometry is unachievable.
- *
- * @min 1
- * @max 10
- * @group Striker
- */
-PARAM_DEFINE_INT32(STR_MAX_ATTEMPT, 3);
 
 /**
  * Strike Terminal Dive Never-Exceed Speed
@@ -183,3 +164,53 @@ PARAM_DEFINE_FLOAT(STR_DIVE_VNE, 35.0f);
  * @group Striker
  */
 PARAM_DEFINE_FLOAT(STR_DIVE_PITCH, 60.0f);
+
+/**
+ * Strike Terminal Dive Throttle
+ *
+ * Throttle commanded during the TERMINAL APN dive.
+ * For aircraft using differential thrust for pitch (e.g. quadtailsitter),
+ * values below 1.0 (e.g. 0.7-0.8) are required to leave control authority
+ * headroom for pitch control.
+ *
+ * @unit norm
+ * @min 0.0
+ * @max 1.0
+ * @decimal 2
+ * @increment 0.05
+ * @group Striker
+ */
+PARAM_DEFINE_FLOAT(STR_DIVE_THR, 0.80f);
+
+/**
+ * Strike Terminal Miss Action
+ *
+ * What StrikeGuidance does on its own when it detects the TERMINAL dive has
+ * passed its closest point and is now diverging (closing range growing
+ * again instead of shrinking) — i.e. the aircraft has flown past the target
+ * without reaching it. Without this, nothing in TERMINAL notices a miss: the
+ * proportional-navigation law keeps commanding a bank/pitch correction
+ * toward an ever-more-distant point indefinitely, with no automatic
+ * recovery or abort.
+ *
+ * 0: Disabled — no automatic action (legacy behavior). TERMINAL keeps
+ *    running PN guidance even after the closing range starts increasing.
+ *    Only useful for analyzing the raw PN response; not recommended for
+ *    normal operation.
+ * 1: Abort — pitch/throttle ramp to level flight (same ramp as any other
+ *    TERMINAL->RECOVERY transition), then cancel the strike exactly like a
+ *    GCS-issued Abort. Commander restores the previously active mode
+ *    (e.g. resumes the mission).
+ * 2: Terminate — immediately commands MAV_CMD_DO_FLIGHTTERMINATION. No
+ *    pitch-up ramp. Intended for deliberately ending the flight on a miss
+ *    (e.g. scoring/grading a strike attempt in simulation); do not enable
+ *    on hardware you do not intend to lose.
+ *
+ * @min 0
+ * @max 2
+ * @value 0 Disabled
+ * @value 1 Abort
+ * @value 2 Terminate
+ * @group Striker
+ */
+PARAM_DEFINE_INT32(STR_MISS_ACT, 1);

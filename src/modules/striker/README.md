@@ -51,17 +51,44 @@ The module listens for **`MAV_CMD_USER_1` (ID: 31010)** on the `vehicle_command`
 | `param5`  | Lat     | double | Safe recovery waypoint latitude        |
 | `param6`  | Lon     | double | Safe recovery waypoint longitude       |
 
-> If `param5`/`param6` are non-zero, a **Guided Abort** is triggered: the vehicle climbs to `STR_REC_ALT` and repositions to the given coordinates. If zero, strike is simply cancelled (Hold/Loiter).
->
-> This matters for **mission-planned** Strike items specifically: QGC's Plan
-> editor always shows and uploads a coordinate for a Strike item regardless
-> of which Action is selected (its generic item editor can't conditionally
-> hide the coordinate picker based on another field's value) — so a
-> mission-planned Abort item will carry whatever lat/lon was last set on it.
-> That's harmless by design: it's exactly the zero-means-cancel /
-> non-zero-means-guided-abort behavior above, so just confirm the Abort
-> item's coordinate is genuinely `0,0` if you want a plain cancel rather
-> than a guided reposition.
+> If `param5`/`param6` are non-zero, a **Guided Abort** is triggered: the vehicle climbs to at least `STR_REC_ALT` above the higher of home and the target, and repositions to the given coordinates. If zero, strike is simply cancelled (Hold/Loiter).
+
+### As a Mission Item
+
+A `MAV_CMD_USER_1` mission item (QGC Plan view: **Strike Point**) uses the
+item's own lat/lon/alt as the target. When the mission reaches it:
+
+1. navigator sends the same command a live strike sends and marks the item
+   complete immediately — the vehicle does **not** fly to the point first;
+2. Commander switches to `NAVIGATION_STATE_STRIKE`;
+3. when the strike ends (success, abort, or mode switch) Commander restores
+   `AUTO_MISSION`, which resumes at the **next** item. A mission resumed on
+   the Strike item itself skips it rather than striking again
+   (`MissionBase::on_activation`).
+
+Mission rules, enforced by the mission feasibility check at upload:
+
+- **Action must be Strike.** An Abort item can't abort anything (the
+  mission isn't running while a strike is in progress), and because the GCS
+  always uploads a real coordinate it would trigger the Guided Abort
+  reposition instead, abandoning the mission. Abort is a live command only.
+- **Fixed-wing or VTOL vehicles only.**
+- **On a VTOL, the item must come after the vehicle is in fixed-wing
+  flight** — after a VTOL Takeoff or a transition-to-FW item — since striker
+  rejects strikes in hover.
+- **The waypoint immediately before a Strike item must be within 20 m of
+  `STR_IP_ALT` above home.** INGRESS flies a straight line to the Initial
+  Point with no orbit to fix altitude anymore, so the mission plan — not
+  guidance — is responsible for arriving near the right altitude.
+- **That same waypoint must be at least `x_kinematic + STR_ALIGN_DIST` from
+  the target** (the same standoff `strike_manager` computes the IP at),
+  otherwise the dynamically-placed IP ends up too close to, or behind, the
+  vehicle's position when the strike fires.
+  (Skipped if the preceding item has no position, e.g. Strike is the first
+  item, or follows a `DO_*` command.)
+
+Return modes that replay the mission (mission-landing / reverse-mission RTL)
+skip Strike items, so an RTL can never strike on the way home.
 
 ---
 
@@ -85,11 +112,10 @@ The module listens for **`MAV_CMD_USER_1` (ID: 31010)** on the `vehicle_command`
 | `ahp_x`, `ahp_y`, `ahp_z`| float  | Attack Heading Point NED (TERMINAL transition trigger)            |
 | `x_kinematic`            | float  | Horizontal dive reach [m] — TERMINAL transition threshold         |
 | `cruise_speed`           | float  | Snapshotted `STR_CRUISE_SPD` [m/s]                                |
-| `descent_angle`          | float  | Snapshotted `STR_DESCENT_ANG` [rad]                               |
 | `loiter_radius`          | float  | Snapshotted `STR_LOITER_RAD` [m]                                  |
-| `max_attempts`           | uint8  | Snapshotted `STR_MAX_ATTEMPT`                                     |
 | `dive_vne`               | float  | Snapshotted `STR_DIVE_VNE` [m/s] — TERMINAL-only overspeed ceiling, separate from cruise `FW_AIRSPD_MAX` |
 | `dive_pitch_lim`         | float  | Snapshotted `STR_DIVE_PITCH` [rad] — TERMINAL-only nose-down pitch magnitude, separate from cruise `FW_P_LIM_MIN` |
+| `miss_action`            | uint8  | Snapshotted `STR_MISS_ACT`                                        |
 | `designation_id`         | uint32 | Increments only on a genuine new `MAV_CMD_USER_1`; distinguishes a fresh command from a heartbeat/reset-reprojection republish (prevents silently auto-resuming after a failsafe-forced departure — see Abort Behavior) |
 | `active`                 | bool   | Whether a strike is ongoing                                       |
 | `action_type`            | uint8  | `0` = Strike, `1` = Abort                                         |
@@ -100,16 +126,16 @@ The module listens for **`MAV_CMD_USER_1` (ID: 31010)** on the `vehicle_command`
 
 | Parameter        | Default | Description                                                     |
 |------------------|---------|-----------------------------------------------------------------|
-| `STR_REC_ALT`    | 100 m   | Altitude (AMSL) to climb to during Guided Abort                 |
+| `STR_REC_ALT`    | 100 m   | Guided Abort clearance above the higher of home and the most recent target (never a descent) |
 | `STR_IP_ALT`     | —       | Initial Point altitude AGL                                       |
 | `STR_DIVE_ANG`   | —       | Terminal dive angle, sets `x_kinematic`                          |
-| `STR_SETTLE_T`   | —       | Settle time used for the IP standoff buffer                      |
-| `STR_CRUISE_SPD` | 15 m/s  | Commanded EAS during INGRESS/ALIGNMENT                           |
-| `STR_DESCENT_ANG`| 10 deg  | Nose-down pitch for the fast INGRESS descent                     |
-| `STR_LOITER_RAD` | 80 m    | IP holding-orbit radius                                          |
-| `STR_MAX_ATTEMPT`| 3       | ALIGNMENT→INGRESS retries before giving up                       |
+| `STR_ALIGN_DIST` | 80 m    | Direct standoff distance for the ALIGNMENT leg (IP sits `x_kinematic + STR_ALIGN_DIST` from the target) |
+| `STR_CRUISE_SPD` | 15 m/s  | Commanded EAS during INGRESS and ALIGNMENT                      |
+| `STR_LOITER_RAD` | 80 m    | IP reference radius (sent to QGC for the map circle display)     |
 | `STR_DIVE_VNE`   | 35 m/s  | TERMINAL dive-only overspeed ceiling — **not** `FW_AIRSPD_MAX` (cruise); must be tuned to the airframe's actual dive VNE, since a full-throttle TERMINAL dive is expected to exceed cruise airspeed |
 | `STR_DIVE_PITCH` | 60 deg | Steepest nose-down pitch the TERMINAL dive may command — **not** `FW_P_LIM_MIN` (cruise, e.g. -15 deg on the stock advanced_plane airframes); must be validated by real bench/flight test on this specific airframe, not just raised |
+| `STR_DIVE_THR`   | 0.80    | Throttle setpoint during TERMINAL dive (0.0–1.0) — values below 1.0 (e.g. 0.7–0.8) preserve motor control headroom for differential-thrust airframes (quadtailsitter) |
+| `STR_MISS_ACT`   | Abort   | What TERMINAL does on detecting a miss (dive passed closest approach and is diverging): Disabled / Abort / Terminate |
 
 All `STR_*` values are snapshotted into `strike_target` at designation time, so
 the guidance flies the same numbers the IP/AHP geometry was computed with.
@@ -134,7 +160,7 @@ constant in the guidance source, if the dive/recovery angle needs adjusting.
            │              FixedwingPositionControl runs Pro-Nav guidance
            │
            ├──── Receive Abort (action=1, with lat/lon) ────►  [GUIDED ABORT]
-           │                                                      Climb to STR_REC_ALT
+           │                                                      Climb to STR_REC_ALT clearance
            │                                                      Reposition to safe coords
            │
            ├──── External mode change (user switches flight mode)
@@ -168,6 +194,15 @@ the abort-out-of-dive path, not the single-stage Pro-Nav described in older
 revisions of this file. `FixedwingPositionControl::control_strike()` no longer
 exists.
 
+In INGRESS the vehicle flies straight to the IP — there is no orbit. When it
+reaches the IP (within the acceptance radius) it transitions to ALIGNMENT
+immediately, regardless of altitude error. Any remaining altitude difference is
+worked off during the ALIGNMENT leg, which also commands the IP altitude via
+TECS. The mission planner is responsible for placing the last waypoint at or
+above `STR_IP_ALT` so the vehicle arrives near the correct altitude.
+Nothing checks terrain between the vehicle and the IP: over high ground, plan a
+climb (e.g. a loiter-to-altitude item) before the Strike item.
+
 The terminal phase is **pure proportional navigation** in the horizontal plane
 (`a_lat = N·V·λ̇`, issued directly as a lateral acceleration) combined with an
 elevation-angle pursuit term in pitch. It is therefore not full 3-D APN, despite
@@ -182,11 +217,28 @@ There are two distinct abort mechanisms:
 ### 1. Active Abort (QGC Button / MAVLink)
 - Triggered by `MAV_CMD_USER_1` with `param1 = 1`
 - If recovery coordinates (lat/lon) are provided → **Guided Abort**
-  - Issues `VEHICLE_CMD_DO_REPOSITION` with altitude = `STR_REC_ALT`
+  - Issues `VEHICLE_CMD_DO_REPOSITION` with altitude
+    `max(current, home + STR_REC_ALT, target + STR_REC_ALT)` AMSL
+    (`recovery_altitude.hpp`). It never descends. PX4 has no terrain map, so
+    only home and the target are known ground heights: terrain elsewhere on
+    the recovery leg must be cleared by the operator's choice of coordinates.
   - Vehicle climbs first, then flies to safe zone
 - If no coordinates → Strike cancelled, vehicle enters Loiter
 
-### 2. Passive Abort (Watchdog)
+### 2. Guidance Gives Up
+- ALIGNMENT fails to reach the target on the attack bearing within 60 s.
+- ALIGNMENT is one-shot: a timeout cancels the strike directly. It does not
+  fall back to INGRESS and retry — a retry would re-fly the identical
+  geometry (same designation, same IP/AHP; strike_manager does not
+  recompute), so it could only ever help a transient condition, never a
+  structural one.
+- `FixedWingModeManager` publishes a plain cancel (`MAV_CMD_USER_1`, Abort, no
+  coordinates) addressed to itself, so it is not forwarded over MAVLink.
+  striker clears the target and Commander restores the interrupted mode
+  (a mission resumes at its next item).
+- Guidance stays inert for that designation until then, so it can't re-fly it.
+
+### 3. Passive Abort (Watchdog)
 - Triggered automatically if `nav_state` changes away from `STRIKE` (e.g., user flips RC switch to Loiter, or a failsafe — RC loss, geofence, low battery — forces an exit)
 - Updates internal `_strike_active` flag and publishes `strike_target.active = false`
 - Does **not** command the vehicle to move — only cleans up state
@@ -317,6 +369,7 @@ striker stop
 | `strike_manager.cpp`        | Main module: command handler, watchdog, abort logic   |
 | `strike_manager.h`          | Class definition, subscriptions, parameter handle     |
 | `strike_manager_params.c`   | Parameter definitions (`STR_*`)                       |
+| `recovery_altitude.hpp`     | Guided Abort recovery altitude (`RecoveryAltitudeTest.cpp`) |
 | `module.yaml`               | Module metadata                                       |
 | `CMakeLists.txt`            | Build config                                          |
 
@@ -331,8 +384,12 @@ striker stop
 | `src/modules/fw_mode_manager/FixedWingModeManager.cpp`   | `control_strike()` publishes the setpoints  |
 | `src/modules/fw_mode_manager/strike_guidance/StrikeGuidance.hpp/.cpp` | State machine, PN law, `FW_R_LIM`/`FW_P_LIM_*`-bounded pitch/roll, EKF-reset hold, terrain-aware RECOVERY floor |
 | `src/modules/commander/px4_custom_mode.h`               | QGC mode display mapping                  |
-| `src/modules/navigator/mission_block.cpp`               | Mission item support for `MAV_CMD_USER_1` |
-| `src/modules/mavlink/mavlink_mission.cpp`               | Whitelisted `MAV_CMD_USER_1 (31010)`      |
+| `src/modules/navigator/navigation.h`                    | `NAV_CMD_STRIKE = 31010`                  |
+| `src/modules/navigator/mission_block.cpp`               | Issues the strike; item completes instantly |
+| `src/modules/navigator/mission_base.cpp`                | Resume skips an already-issued Strike item |
+| `src/modules/navigator/rtl_*mission*.cpp`               | RTL mission replay skips Strike items     |
+| `src/modules/navigator/MissionFeasibility/FeasibilityChecker.*` | Strike allowed; Action/vehicle/VTOL-order rules |
+| `src/modules/mavlink/mavlink_mission.cpp`               | Upload and download of `MAV_CMD_USER_1 (31010)` |
 | `ROMFS/px4fmu_common/init.d/rc.vtol_apps`               | `striker start`, so STRIKE is reachable on VTOL airframes |
 
 ---

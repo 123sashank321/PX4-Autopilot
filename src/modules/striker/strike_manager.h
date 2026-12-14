@@ -53,6 +53,7 @@
 #include <uORB/topics/strike_target.h>
 #include <uORB/topics/vehicle_local_position.h>
 #include <uORB/topics/vehicle_global_position.h>
+#include <uORB/topics/home_position.h>
 #include <uORB/topics/vehicle_status.h>
 #include <uORB/topics/parameter_update.h>
 #include <uORB/topics/vehicle_command_ack.h>
@@ -110,6 +111,7 @@ private:
 	vehicle_status_s _vehicle_status{};  ///< latest, refreshed every Run() before commands are handled
 	uORB::Subscription _global_pos_sub{ORB_ID(vehicle_global_position)};
 	uORB::Subscription _local_pos_sub{ORB_ID(vehicle_local_position)};
+	uORB::Subscription _home_position_sub{ORB_ID(home_position)};
 	// STR_* parameters are only re-read when this fires. Without it,
 	// updateParams() runs once in init() and every later QGC change is
 	// silently ignored until reboot.
@@ -148,6 +150,7 @@ private:
 	double _target_lat{0.0};
 	double _target_lon{0.0};
 	float  _target_alt{0.f};
+	float  _target_amsl{NAN};  ///< [m] most recent designated target, for the Guided Abort recovery altitude
 	uint8_t _last_xy_reset{0};
 	uint8_t _last_z_reset{0};
 
@@ -159,6 +162,11 @@ private:
 	// Helper: convert geodetic to local NED
 	bool global_to_local(double lat, double lon, float alt, matrix::Vector3f &ned);
 
+	// True if the target lies at or above the vehicle: a dive can never reach it,
+	// and it usually means the GCS altitude is in a different datum (e.g. real
+	// terrain AMSL sent to a SITL world whose origin is at 0 m).
+	bool target_above_vehicle(double lat, double lon, float alt);
+
 	// Compute IP / AHP geometry and fill strike_target_s fields
 	void compute_geometry(const matrix::Vector3f &target_ned,
 			      const matrix::Vector3f &vehicle_ned,
@@ -168,13 +176,13 @@ private:
 		(ParamFloat<px4::params::STR_REC_ALT>)     _param_str_rec_alt,
 		(ParamFloat<px4::params::STR_IP_ALT>)      _param_str_ip_alt,
 		(ParamFloat<px4::params::STR_DIVE_ANG>)    _param_str_dive_ang,
-		(ParamFloat<px4::params::STR_SETTLE_T>)    _param_str_settle_t,
+		(ParamFloat<px4::params::STR_ALIGN_DIST>)  _param_str_align_dist,
 		(ParamFloat<px4::params::STR_CRUISE_SPD>)  _param_str_cruise_spd,
-		(ParamFloat<px4::params::STR_DESCENT_ANG>) _param_str_descent_ang,
 		(ParamFloat<px4::params::STR_LOITER_RAD>)  _param_str_loiter_rad,
-		(ParamInt<px4::params::STR_MAX_ATTEMPT>)   _param_str_max_attempt,
 		(ParamFloat<px4::params::STR_DIVE_VNE>)    _param_str_dive_vne,
-		(ParamFloat<px4::params::STR_DIVE_PITCH>) _param_str_dive_pitch_lim
+		(ParamFloat<px4::params::STR_DIVE_PITCH>) _param_str_dive_pitch_lim,
+		(ParamFloat<px4::params::STR_DIVE_THR>)   _param_str_dive_thr,
+		(ParamInt<px4::params::STR_MISS_ACT>)      _param_str_miss_action
 	)
 
 };

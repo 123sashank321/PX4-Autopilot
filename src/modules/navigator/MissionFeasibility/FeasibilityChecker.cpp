@@ -38,6 +38,7 @@
 #include "../mission_block.h"
 #include <lib/mathlib/mathlib.h>
 #include <lib/geo/geo.h>
+#include <uORB/topics/vtol_vehicle_status.h>
 
 FeasibilityChecker::FeasibilityChecker() :
 	ModuleParams(nullptr)
@@ -58,6 +59,12 @@ void FeasibilityChecker::reset()
 	_mission_item_previous = {};
 
 	_first_waypoint_found = false;
+
+	_vtol_fw_phase = false;
+
+	_has_strike = false;
+	_counting_recovery_points = false;
+	_strike_recovery_points = 0;
 
 	_last_lat = (double)NAN;
 	_last_lon = (double)NAN;
@@ -103,6 +110,9 @@ void FeasibilityChecker::updateData()
 		} else {
 			_vehicle_type = VehicleType::Other;
 		}
+
+		_vtol_in_fw_flight = (status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_FIXED_WING)
+				     && !status.in_transition_mode;
 	}
 
 	vehicle_land_detected_s land_detected = {};
@@ -140,6 +150,24 @@ void FeasibilityChecker::updateData()
 
 	if (handle != PARAM_INVALID) {
 		param_get(handle, &_param_mis_takeoff_land_req);
+	}
+
+	handle = param_find("STR_IP_ALT");
+
+	if (handle != PARAM_INVALID) {
+		param_get(handle, &_param_str_ip_alt);
+	}
+
+	handle = param_find("STR_DIVE_ANG");
+
+	if (handle != PARAM_INVALID) {
+		param_get(handle, &_param_str_dive_ang);
+	}
+
+	handle = param_find("STR_ALIGN_DIST");
+
+	if (handle != PARAM_INVALID) {
+		param_get(handle, &_param_str_align_dist);
 	}
 }
 
@@ -198,6 +226,120 @@ void FeasibilityChecker::doCommonChecks(mission_item_s &mission_item, const int 
 	if (!_checks_failed.flags.items_fit_to_vehicle_type_failed) {
 		_checks_failed.flags.items_fit_to_vehicle_type_failed = !checkItemsFitToVehicleType(mission_item);
 	}
+
+	if (!_checks_failed.flags.strike_recovery_points_failed) {
+		_checks_failed.flags.strike_recovery_points_failed = !checkStrikeRecoveryPoints(mission_item, current_index);
+	}
+
+	if (!_checks_failed.flags.strike_approach_geometry_failed) {
+		_checks_failed.flags.strike_approach_geometry_failed = !checkStrikeApproachGeometry(mission_item, current_index);
+	}
+}
+
+bool FeasibilityChecker::checkStrikeRecoveryPoints(const mission_item_s &mission_item, const int current_index)
+{
+	switch (mission_item.nav_cmd) {
+	case NAV_CMD_STRIKE:
+		// Only waypoints after the last Strike are recovery points
+		_has_strike = true;
+		_counting_recovery_points = true;
+		_strike_recovery_points = 0;
+		break;
+
+	case NAV_CMD_DO_LAND_START:
+	case NAV_CMD_LAND:
+	case NAV_CMD_VTOL_LAND:
+		// Waypoints from here on belong to the landing pattern
+		_counting_recovery_points = false;
+		break;
+
+	case NAV_CMD_WAYPOINT:
+		if (_counting_recovery_points && (++_strike_recovery_points > MAX_STRIKE_RECOVERY_POINTS)) {
+			mavlink_log_critical(_mavlink_log_pub, "Mission rejected: item %i: at most %i recovery points after Strike\t",
+					     current_index + 1, MAX_STRIKE_RECOVERY_POINTS);
+			events::send<int16_t, int16_t>(events::ID("navigator_mis_strike_recovery_max"), {events::Log::Error, events::LogInternal::Info},
+						       "Mission rejected: item {1}: at most {2} recovery points after Strike",
+						       current_index + 1, MAX_STRIKE_RECOVERY_POINTS);
+			return false;
+		}
+
+		break;
+
+	default:
+		break;
+	}
+
+	return true;
+}
+
+bool FeasibilityChecker::checkStrikeApproachGeometry(const mission_item_s &mission_item, const int current_index)
+{
+	if (mission_item.nav_cmd != NAV_CMD_STRIKE) {
+		return true;
+	}
+
+	// Nothing to check against if the preceding item has no position (e.g. Strike
+	// is the first item, or follows a DO_* command) -- INGRESS will fly from
+	// wherever the vehicle actually is at command time instead.
+	if (!MissionBlock::item_contains_position(_mission_item_previous)) {
+		return true;
+	}
+
+	// INGRESS flies a straight line to the Initial Point and no longer orbits to
+	// fix altitude, so the preceding waypoint must already be at or above
+	// target_alt + STR_IP_ALT (matching strike_manager::compute_geometry).
+	static constexpr float STRIKE_IP_ALT_TOLERANCE_M = 20.0f;
+
+	const float prev_alt_amsl = _mission_item_previous.altitude_is_relative
+				    ? _mission_item_previous.altitude + _home_alt_msl
+				    : _mission_item_previous.altitude;
+	const float target_alt_amsl = !PX4_ISFINITE(mission_item.altitude)
+				      ? _home_alt_msl
+				      : (mission_item.altitude_is_relative
+					 ? mission_item.altitude + _home_alt_msl
+					 : mission_item.altitude);
+	const float required_ip_alt_amsl = target_alt_amsl + _param_str_ip_alt;
+
+	if (PX4_ISFINITE(_home_alt_msl) && (_param_str_ip_alt > FLT_EPSILON)
+	    && (prev_alt_amsl < required_ip_alt_amsl - STRIKE_IP_ALT_TOLERANCE_M)) {
+		const float alt_shortfall = required_ip_alt_amsl - prev_alt_amsl;
+		mavlink_log_critical(_mavlink_log_pub,
+				     "Mission rejected: item %i: waypoint before Strike is %dm below STR_IP_ALT\t",
+				     current_index + 1, (int)alt_shortfall);
+		events::send<int16_t, int16_t>(events::ID("navigator_mis_strike_ip_alt_mismatch"),
+				{events::Log::Error, events::LogInternal::Info},
+				"Mission rejected: item {1}: waypoint before Strike is {2}m below STR_IP_ALT",
+				current_index + 1, (int16_t)alt_shortfall);
+		return false;
+	}
+
+	// Enough standoff distance for the IP/AHP geometry (x_kinematic + STR_ALIGN_DIST,
+	// same as strike_manager::compute_geometry) to actually fit between the previous
+	// waypoint and the target -- otherwise the dynamically-placed IP ends up behind
+	// or too close to the vehicle's position when the strike fires.
+	const float dive_ang_rad = math::radians(_param_str_dive_ang);
+
+	if (_param_str_ip_alt > FLT_EPSILON && dive_ang_rad > FLT_EPSILON && dive_ang_rad < (M_PI_F / 2.0f) - FLT_EPSILON) {
+		const float x_kinematic = _param_str_ip_alt / tanf(dive_ang_rad);
+		const float min_distance = x_kinematic + _param_str_align_dist;
+
+		const float approach_distance = get_distance_to_next_waypoint(
+				_mission_item_previous.lat, _mission_item_previous.lon,
+				mission_item.lat, mission_item.lon);
+
+		if (approach_distance < min_distance) {
+			mavlink_log_critical(_mavlink_log_pub,
+					     "Mission rejected: item %i: waypoint before Strike is too close to target (%dm, need %dm)\t",
+					     current_index + 1, (int)approach_distance, (int)min_distance);
+			events::send<int16_t, int16_t, int16_t>(events::ID("navigator_mis_strike_approach_too_short"),
+					{events::Log::Error, events::LogInternal::Info},
+					"Mission rejected: item {1}: waypoint before Strike is too close to target ({2}m, need {3}m)",
+					current_index + 1, (int16_t)approach_distance, (int16_t)min_distance);
+			return false;
+		}
+	}
+
+	return true;
 }
 
 void FeasibilityChecker::doVtolChecks(mission_item_s &mission_item, const int current_index, const int last_index)
@@ -206,6 +348,54 @@ void FeasibilityChecker::doVtolChecks(mission_item_s &mission_item, const int cu
 		_checks_failed.flags.land_pattern_validity_failed = !checkLandPatternValidity(mission_item, current_index, last_index);
 	}
 
+	if (!_checks_failed.flags.strike_vtol_order_failed) {
+		_checks_failed.flags.strike_vtol_order_failed = !checkStrikeVtolOrder(mission_item, current_index);
+	}
+}
+
+bool FeasibilityChecker::checkStrikeVtolOrder(const mission_item_s &mission_item, const int current_index)
+{
+	// striker rejects a strike unless the vehicle is established in
+	// fixed-wing flight, so on a VTOL a Strike item must come after the
+	// mission has put the vehicle into fixed-wing mode. Track that through the
+	// items: a mission uploaded while already cruising in FW starts in FW.
+	if (current_index == 0) {
+		_vtol_fw_phase = !_is_landed && _vtol_in_fw_flight;
+	}
+
+	switch (mission_item.nav_cmd) {
+	case NAV_CMD_VTOL_TAKEOFF: // climbs in MC, then transitions to FW
+		_vtol_fw_phase = true;
+		break;
+
+	case NAV_CMD_DO_VTOL_TRANSITION:
+		_vtol_fw_phase = (lroundf(mission_item.params[0]) == vtol_vehicle_status_s::VEHICLE_VTOL_STATE_FW);
+		break;
+
+	case NAV_CMD_TAKEOFF:
+	case NAV_CMD_LAND:
+	case NAV_CMD_VTOL_LAND:
+		_vtol_fw_phase = false;
+		break;
+
+	case NAV_CMD_STRIKE:
+		if (!_vtol_fw_phase) {
+			mavlink_log_critical(_mavlink_log_pub,
+					     "Mission rejected: item %i: Strike must come after the VTOL transition to fixed-wing\t",
+					     current_index + 1);
+			events::send<int16_t>(events::ID("navigator_mis_strike_vtol_mc"), {events::Log::Error, events::LogInternal::Info},
+					      "Mission rejected: item {1}: Strike must come after the VTOL transition to fixed-wing",
+					      current_index + 1);
+			return false;
+		}
+
+		break;
+
+	default:
+		break;
+	}
+
+	return true;
 }
 
 void FeasibilityChecker::doFixedWingChecks(mission_item_s &mission_item, const int current_index, const int last_index)
@@ -285,7 +475,8 @@ bool FeasibilityChecker::checkMissionItemValidity(mission_item_s &mission_item, 
 	    mission_item.nav_cmd != NAV_CMD_SET_CAMERA_SOURCE &&
 	    mission_item.nav_cmd != NAV_CMD_SET_CAMERA_ZOOM &&
 	    mission_item.nav_cmd != NAV_CMD_SET_CAMERA_FOCUS &&
-	    mission_item.nav_cmd != NAV_CMD_DO_VTOL_TRANSITION) {
+	    mission_item.nav_cmd != NAV_CMD_DO_VTOL_TRANSITION &&
+	    mission_item.nav_cmd != NAV_CMD_STRIKE) {
 
 		mavlink_log_critical(_mavlink_log_pub, "Mission rejected: item %i: unsupported cmd: %d\t",
 				     (int)(current_index + 1),
@@ -293,6 +484,30 @@ bool FeasibilityChecker::checkMissionItemValidity(mission_item_s &mission_item, 
 		events::send<uint16_t, uint16_t>(events::ID("navigator_mis_unsup_cmd"), {events::Log::Error, events::LogInternal::Warning},
 						 "Mission rejected: item {1}: unsupported command: {2}", current_index + 1, mission_item.nav_cmd);
 		return false;
+	}
+
+	if (mission_item.nav_cmd == NAV_CMD_STRIKE) {
+		// striker only accepts a strike in established fixed-wing flight.
+		if (_vehicle_type != VehicleType::FixedWing && _vehicle_type != VehicleType::Vtol) {
+			mavlink_log_critical(_mavlink_log_pub, "Mission rejected: item %i: Strike needs a fixed-wing or VTOL vehicle\t",
+					     current_index + 1);
+			events::send<int16_t>(events::ID("navigator_mis_strike_vehicle_type"), {events::Log::Error, events::LogInternal::Info},
+					      "Mission rejected: item {1}: Strike needs a fixed-wing or VTOL vehicle", current_index + 1);
+			return false;
+		}
+
+		// Only Action 0 (Strike) is meaningful in a mission. An Abort item
+		// can't abort anything, since the mission isn't running while a strike
+		// is in progress, and because the GCS always uploads a real coordinate
+		// striker would treat it as a Guided Abort: reposition and switch to
+		// Hold, abandoning the mission. Abort stays a live command.
+		if (lroundf(mission_item.params[0]) != 0) {
+			mavlink_log_critical(_mavlink_log_pub, "Mission rejected: item %i: Strike item must use action Strike\t",
+					     current_index + 1);
+			events::send<int16_t>(events::ID("navigator_mis_strike_action"), {events::Log::Error, events::LogInternal::Info},
+					      "Mission rejected: item {1}: Strike item must use action Strike", current_index + 1);
+			return false;
+		}
 	}
 
 	// check if the mission starts with a land command while the vehicle is landed
@@ -533,6 +748,16 @@ bool FeasibilityChecker::checkTakeoffLandAvailable()
 {
 	bool result = true;
 
+	// Recovery points bring the vehicle back after a strike, so it must be able to land,
+	// whatever MIS_TKO_LAND_REQ says. Without them a Strike mission is one-way and
+	// landingSatisfied() waives the landing requirement below.
+	if (_has_strike && (_strike_recovery_points > 0) && !_landing_valid) {
+		mavlink_log_critical(_mavlink_log_pub, "Mission rejected: Recovery points need a landing after them.\t");
+		events::send(events::ID("navigator_mis_strike_recovery_land"), {events::Log::Error, events::LogInternal::Info},
+			     "Mission rejected: Recovery points need a landing after them");
+		return false;
+	}
+
 	switch (_param_mis_takeoff_land_req) {
 	case 0:
 		result = true;
@@ -551,7 +776,7 @@ bool FeasibilityChecker::checkTakeoffLandAvailable()
 		break;
 
 	case 2:
-		result = _landing_valid;
+		result = landingSatisfied();
 
 		if (!result) {
 			mavlink_log_critical(_mavlink_log_pub, "Mission rejected: Landing waypoint/pattern required.\t");
@@ -562,7 +787,7 @@ bool FeasibilityChecker::checkTakeoffLandAvailable()
 		break;
 
 	case 3:
-		result = _has_takeoff && _landing_valid;
+		result = _has_takeoff && landingSatisfied();
 
 		if (!result) {
 			mavlink_log_critical(_mavlink_log_pub, "Mission rejected: Takeoff or Landing item missing.\t");
@@ -573,16 +798,17 @@ bool FeasibilityChecker::checkTakeoffLandAvailable()
 		break;
 
 	case 4:
-		result = hasMissionBothOrNeitherTakeoffAndLanding();
+		// A one-way Strike mission never lands, so takeoff and landing can't be paired
+		result = isOneWayStrike() || hasMissionBothOrNeitherTakeoffAndLanding();
 
 		break;
 
 	case 5:
 		if (_is_landed) {
-			result = hasMissionBothOrNeitherTakeoffAndLanding();
+			result = isOneWayStrike() || hasMissionBothOrNeitherTakeoffAndLanding();
 
 		} else if (!_has_vtol_approach) {
-			result = _landing_valid;
+			result = landingSatisfied();
 
 			if (!result) {
 				mavlink_log_critical(_mavlink_log_pub, "Mission rejected: Landing waypoint/pattern required.");

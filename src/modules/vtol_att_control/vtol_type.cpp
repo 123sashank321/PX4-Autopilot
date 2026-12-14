@@ -230,6 +230,10 @@ bool VtolType::isQuadchuteEnabled()
 
 bool VtolType::isMinAltBreached()
 {
+	if (_attc->get_nav_state() == vehicle_status_s::NAVIGATION_STATE_STRIKE) {
+		return false;
+	}
+
 	// fixed-wing minimum altitude
 	if (_param_vt_fw_min_alt.get() > FLT_EPSILON) {
 
@@ -246,7 +250,8 @@ bool VtolType::isUncommandedDescent()
 {
 	const float current_altitude = -_local_pos->z + _local_pos->ref_alt;
 
-	if (_param_vt_qc_alt_loss.get() > FLT_EPSILON && _local_pos->z_valid && _local_pos->z_global
+	if (_attc->get_nav_state() != vehicle_status_s::NAVIGATION_STATE_STRIKE
+	    && _param_vt_qc_alt_loss.get() > FLT_EPSILON && _local_pos->z_valid && _local_pos->z_global
 	    && _v_control_mode->flag_control_altitude_enabled
 	    && PX4_ISFINITE(_tecs_status->altitude_reference)
 	    && (current_altitude < _tecs_status->altitude_reference)

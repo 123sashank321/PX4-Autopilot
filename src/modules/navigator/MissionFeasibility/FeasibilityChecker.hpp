@@ -98,10 +98,14 @@ private:
 	float _param_mis_dist_1wp{0.f};
 	float _param_nav_acc_rad{0.f};
 	int32_t _param_mis_takeoff_land_req{0};
+	float _param_str_ip_alt{0.f};
+	float _param_str_dive_ang{0.f};
+	float _param_str_align_dist{0.f};
 
 	bool _is_landed{false};
 	float _home_alt_msl{NAN};
 	bool _has_vtol_approach{false};
+	bool _vtol_in_fw_flight{false}; ///< vehicle is currently established in fixed-wing flight
 	matrix::Vector2d _home_lat_lon = matrix::Vector2d((double)NAN, (double)NAN);
 	VehicleType _vehicle_type{VehicleType::RotaryWing};
 
@@ -114,6 +118,9 @@ private:
 			bool fixed_wing_land_approach_failed : 1;
 			bool takeoff_land_available_failed : 1;
 			bool items_fit_to_vehicle_type_failed : 1;
+			bool strike_vtol_order_failed : 1;
+			bool strike_recovery_points_failed : 1;
+			bool strike_approach_geometry_failed : 1;
 		} flags;
 		uint16_t value {0};
 	} _checks_failed{};
@@ -131,6 +138,18 @@ private:
 
 	// internal checkHorizontalDistanceToFirstWaypoint variables
 	bool _first_waypoint_found{false};
+
+	// internal VTOL Strike ordering check: whether the mission has the vehicle
+	// in fixed-wing flight at the current item
+	bool _vtol_fw_phase{false};
+
+	// internal Strike recovery-point tracking. Recovery points are the waypoints after
+	// the last Strike item (before any landing): the mission resumes there once a
+	// strike ends. With none the flight is one-way and needs no landing.
+	static constexpr int MAX_STRIKE_RECOVERY_POINTS = 3;
+	bool _has_strike{false};
+	bool _counting_recovery_points{false};
+	int _strike_recovery_points{0};
 
 	// internal checkDistancesBetweenWaypoints variables
 	double _last_lat{(double)NAN};
@@ -226,6 +245,38 @@ private:
 	 * @param current_index The current mission index
 	*/
 	void doVtolChecks(mission_item_s &mission_item, const int current_index, const int last_index);
+
+	/**
+	 * @brief On a VTOL, reject a Strike item the mission reaches before transitioning to fixed-wing
+	 *
+	 * @return False if the check failed.
+	 */
+	bool checkStrikeVtolOrder(const mission_item_s &mission_item, const int current_index);
+
+	/**
+	 * @brief Count recovery points (waypoints after the last Strike) and reject more than MAX_STRIKE_RECOVERY_POINTS
+	 *
+	 * @return False if the check failed.
+	*/
+	bool checkStrikeRecoveryPoints(const mission_item_s &mission_item, const int current_index);
+
+	/**
+	 * @brief Reject a Strike item whose preceding waypoint doesn't give StrikeGuidance a clean
+	 * straight-line approach: wrong altitude (INGRESS has no orbit to fix it anymore) or not
+	 * enough standoff distance for the IP/AHP geometry to fit.
+	 *
+	 * @return False if the check failed.
+	*/
+	bool checkStrikeApproachGeometry(const mission_item_s &mission_item, const int current_index);
+
+	/**
+	 * @brief Whether the mission's landing requirement is met: a valid landing, or a one-way
+	 * Strike mission (Strike with no recovery points) that never comes back to land.
+	*/
+	bool landingSatisfied() const { return _landing_valid || isOneWayStrike(); }
+
+	/// A Strike mission with no recovery points: the flight ends at the target and never lands
+	bool isOneWayStrike() const { return _has_strike && (_strike_recovery_points == 0); }
 
 	/**
 	 * @brief Run checks which are only related to fixed wing vehicles.

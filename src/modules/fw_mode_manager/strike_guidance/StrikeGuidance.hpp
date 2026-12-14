@@ -59,7 +59,7 @@ public:
 
 	// ── Strike state machine ─────────────────────────────────────────────────
 	enum class State : uint8_t {
-		INGRESS   = 0,  ///< Fly to Initial Point at cruise altitude (NPFG + TECS)
+		INGRESS   = 0,  ///< Fly straight to Initial Point (NPFG + TECS), transition on arrival
 		ALIGNMENT = 1,  ///< Fly IP→AHP on attack bearing (NPFG + TECS)
 		TERMINAL  = 2,  ///< APN terminal dive (lateral_accel + pitch_direct)
 		RECOVERY  = 3,  ///< abort from terminal dive
@@ -87,10 +87,6 @@ public:
 		// Lateral
 		float course{NAN};               ///< [rad] NED bearing — finite → NPFG active
 		float lateral_acceleration{0.f}; ///< [m/s²] FRD — used only in TERMINAL
-		bool  needs_loiter{false};       ///< true when IP orbit is needed
-		float loiter_center_x{0.f};      ///< IP position for navigateLoiter()
-		float loiter_center_y{0.f};      ///< IP position for navigateLoiter()
-		float loiter_radius{80.f};       ///< [m] orbit radius (STR_LOITER_RAD)
 		// Longitudinal
 		float altitude{NAN};             ///< [m] AMSL for TECS — finite in INGRESS/ALIGNMENT level
 		float airspeed{NAN};             ///< [m/s] EAS for TECS — finite in INGRESS/ALIGNMENT
@@ -98,6 +94,8 @@ public:
 		float throttle_direct{NAN};      ///< [0-1] — 1.0 only in TERMINAL
 		// Status
 		bool  valid{false};              ///< false = no target, hold altitude/wings level
+		bool  give_up{false};            ///< true for one cycle when guidance abandons the strike; the caller must end it
+		bool  terminate_vehicle{false};  ///< true for one cycle when STR_MISS_ACT=Terminate fires; caller must send MAV_CMD_DO_FLIGHTTERMINATION
 		bool  state_changed{false};      ///< true for exactly one cycle when state transitions
 		State state{State::INGRESS};     ///< current phase (for logging/debugging)
 	};
@@ -109,8 +107,8 @@ public:
 	 * @brief Compute strike guidance setpoints for this cycle.
 	 *
 	 * @param now        Current time — passed in rather than read internally via
-	 *                   hrt_absolute_time() so timeout/timer logic (ALIGNMENT/IP-orbit
-	 *                   timeouts, EKF-reset hold, target staleness) is deterministically
+	 *                   hrt_absolute_time() so timeout/timer logic (ALIGNMENT
+	 *                   timeout, EKF-reset hold, target staleness) is deterministically
 	 *                   testable, matching this codebase's existing convention
 	 *                   (e.g. Hysteresis, ManualControl::processInput(now)).
 	 * @param local_pos  Current vehicle local position + velocity (NED)
@@ -152,26 +150,30 @@ private:
 	static constexpr float STRIKE_THROTTLE = 1.0f;  ///< Full throttle during APN dive
 
 	// ── Ingress / Alignment thresholds ──────────────────────────────────────
-	static constexpr float WP_ACCEPT_RADIUS      = 50.0f;   ///< [m] waypoint acceptance circle
-	static constexpr float ALT_TOLERANCE          = 10.0f;   ///< [m] altitude must-be-met window
-	static constexpr float DESCENT_PITCH_DEG      = 20.0f;   ///< [deg] pitch-down during fast INGRESS descent
-	static constexpr float INGRESS_DESCENT_THRESH = 20.0f;   ///< [m] above this error: fast descent; below: altitude hold
+	static constexpr float WP_ACCEPT_RADIUS                = 30.0f;  ///< [m] waypoint acceptance circle
+	static constexpr float ALIGNMENT_HEADING_TOLERANCE_DEG = 7.0f;  ///< [deg] course error to the attack bearing required before TERMINAL may start
 
 	// ── Safety ────────────────────────────────────────────────────────────────
-	static constexpr float ALIGNMENT_TIMEOUT_S   = 60.0f;   ///< [s] timeout for alignment phase
-	static constexpr float IP_ORBIT_TIMEOUT_S    = 120.0f;  ///< [s] timeout for IP orbit
-	static constexpr float VNE_MARGIN_MPS        = 5.0f;    ///< [m/s] below VNE to trigger recovery
-	static constexpr float DESCENT_THROTTLE_FAST = 0.3f;    ///< reduced throttle during pitch bypass
+	static constexpr float ALIGNMENT_TIMEOUT_S   = 60.0f;   ///< [s] one-shot: past this, ALIGNMENT gives up the strike (no INGRESS retry)
+	static constexpr float VNE_MARGIN_MPS        = 5.0f;    ///< [m/s] ramp throttle down over this margin below STR_DIVE_VNE
 	static constexpr float RECOVERY_RAMP_TIME_S  = 2.0f;    ///< [s] seconds to ramp to level
 	static constexpr float RECOVERY_PITCH_TARGET = 0.05f;   ///< [rad] ~3 deg nose up
 	static constexpr float RECOVERY_THROTTLE_IDLE = 0.3f;   ///< partial throttle during recovery
 
+	// ── Terminal lock zone (1/R singularity protection) ─────────────────────
+	static constexpr float LOCK_TIME_TO_GO_S     = 0.7f;    ///< [s] freeze PN/FPA commands in final fraction of a second
+	static constexpr float LOCK_RANGE_3D_M       = 15.0f;   ///< [m] freeze PN/FPA commands inside this 3D range
+
+	// ── Miss detection (STR_MISS_ACT) ────────────────────────────────────────
+	// A margin, not zero, past the tracked closest-approach distance before
+	// declaring a miss: right at the literal minimum, R can tick up by noise
+	// alone for a cycle or two before genuinely diverging.
+	static constexpr float MISS_DETECT_MARGIN_M  = 15.0f;   ///< [m] past _cpa_3d before a miss is declared
+
 	// ── TERMINAL airspeed protection ─────────────────────────────────────────
-	// The dive commands full throttle with TECS bypassed, so nothing else in
+	// The dive commands direct throttle with TECS bypassed, so nothing else in
 	// the loop limits airspeed. Throttle is ramped to zero over the last
-	// VNE_MARGIN_MPS before FW_AIRSPD_MAX, and past that the dive is shallowed
-	// as well, because throttle alone cannot arrest a 45 deg descent.
-	static constexpr float DIVE_PITCH_LIMITED_DEG = 15.0f;  ///< [deg] max dive angle once over VNE
+	// VNE_MARGIN_MPS before STR_DIVE_VNE.
 
 	// ── RECOVERY altitude floor ──────────────────────────────────────────────
 	// A fixed 2 s ramp at idle from a 45 deg dive descends a long way. Below
@@ -186,10 +188,6 @@ private:
 	State _state{State::INGRESS};
 	int   _last_log_rd{INT_MIN};
 
-	/// ALIGNMENT timeouts fall back to INGRESS; without a cap the aircraft can
-	/// re-fly the IP forever when the approach geometry is unachievable.
-	uint8_t _ingress_attempts{0};
-
 	/// A designation older than this is treated as stale. strike_manager
 	/// re-publishes the active target at 10 Hz, so a live strike refreshes well
 	/// inside this window.
@@ -203,9 +201,15 @@ private:
 
 	// ── Timers & Recovery ────────────────────────────────────────────────────
 	hrt_abstime _alignment_entry_time{0};
-	hrt_abstime _ip_orbit_entry_time{0};
 	hrt_abstime _recovery_start_time{0};
 	float       _recovery_pitch_start{NAN}; ///< [rad] pitch at RECOVERY entry, seeded from the live attitude
+
+	/// True when this RECOVERY was entered because STR_MISS_ACT=Abort detected a
+	/// miss (dive passed closest approach and is diverging): on ramp completion
+	/// the strike is cancelled via giveUp() instead of silently resetting to
+	/// INGRESS, which would otherwise re-fly the same approach on a target that
+	/// is still valid/fresh.
+	bool        _recovery_then_give_up{false};
 
 	// ── EKF reset handling ──────────────────────────────────────────────────
 	// vehicle_local_position is re-referenced on a reset; strike_target's x/y/z
@@ -229,6 +233,19 @@ private:
 	hrt_abstime _terminal_entry_time{0};
 	float       _cpa_3d{NAN};         ///< [m] minimum 3D distance to target seen in TERMINAL
 	float       _cpa_horizontal{NAN}; ///< [m] horizontal distance at that same instant
+	bool        _terminal_locked{false}; ///< true once inside 1/R lock zone; freezes lateral/pitch commands
+	bool        _terminated{false};      ///< true once MISS_ACTION_TERMINATE has fired for this attempt
+
+	// ── Give-up latch ────────────────────────────────────────────────────────
+	// After giving up, the designation stays active until strike_manager has
+	// processed the cancel. Without this latch the next cycle would start the
+	// same strike again from INGRESS. Deliberately not cleared by reset(): only
+	// a new designation clears it.
+	bool     _gave_up{false};
+	uint32_t _gave_up_designation{0};
+
+	/// Abandon the strike: reset and latch against restarting this designation.
+	Output giveUp(uint32_t designation_id);
 
 	// ── uORB ─────────────────────────────────────────────────────────────────
 	uORB::Subscription _strike_target_sub{ORB_ID(strike_target)};

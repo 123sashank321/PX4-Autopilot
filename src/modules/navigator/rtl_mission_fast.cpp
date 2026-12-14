@@ -181,7 +181,11 @@ void RtlMissionFast::setActiveMissionItems()
 		}
 	}
 
-	issue_command(_mission_item);
+	// Strike items are for the outbound mission only: replaying one on the
+	// way home would dive on the target again.
+	if (_mission_item.nav_cmd != NAV_CMD_STRIKE) {
+		issue_command(_mission_item);
+	}
 
 	/* set current work item type */
 	_work_item_type = new_work_item_type;

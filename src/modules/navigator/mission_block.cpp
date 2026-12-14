@@ -98,6 +98,11 @@ MissionBlock::is_mission_item_reached_or_completed()
 	case NAV_CMD_DO_SET_HOME:
 	case NAV_CMD_RETURN_TO_LAUNCH:
 
+	// Handed to striker, which takes over via NAVIGATION_STATE_STRIKE. The
+	// item's lat/lon is the target, not a point to fly to, so falling through
+	// to the waypoint-distance check below would never complete it.
+	case NAV_CMD_STRIKE:
+
 		return true;
 
 	// Indefinite Waypoints
@@ -542,7 +547,7 @@ MissionBlock::issue_command(const mission_item_s &item)
 	vehicle_command.param6 = static_cast<double>(item.params[5]);
 	vehicle_command.param7 = item.params[6];
 
-	if (item.nav_cmd == NAV_CMD_DO_SET_ROI_LOCATION || item.nav_cmd == 31010) { // MAV_CMD_USER_1 (Strike)
+	if (item.nav_cmd == NAV_CMD_DO_SET_ROI_LOCATION || item.nav_cmd == NAV_CMD_STRIKE) {
 		// We need to send out the ROI location that was parsed potentially with double precision to lat/lon because mission item parameters 5 and 6 only have float precision
 		vehicle_command.param5 = item.lat;
 		vehicle_command.param6 = item.lon;

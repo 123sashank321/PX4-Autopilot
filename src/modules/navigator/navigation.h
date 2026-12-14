@@ -96,6 +96,7 @@ enum NAV_CMD {
 	NAV_CMD_FENCE_CIRCLE_EXCLUSION = 5004,
 	NAV_CMD_RALLY_POINT = 5100,
 	NAV_CMD_CONDITION_GATE = 4501,
+	NAV_CMD_STRIKE = 31010, // MAV_CMD_USER_1, handed to the striker module
 	NAV_CMD_DO_WINCH = 42600,
 	NAV_CMD_INVALID = UINT16_MAX /* ensure that casting a large number results in a specific error */
 };

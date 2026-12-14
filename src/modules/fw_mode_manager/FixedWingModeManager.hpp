@@ -97,6 +97,7 @@
 #endif // CONFIG_FIGURE_OF_EIGHT
 
 #include "strike_guidance/StrikeGuidance.hpp"
+#include <uORB/topics/strike_status.h>
 #include <uORB/topics/strike_target.h>
 #include <lib/systemlib/mavlink_log.h>
 
@@ -419,7 +420,13 @@ private:
 	// Strike guidance — runs when nav_state == NAVIGATION_STATE_STRIKE
 	StrikeGuidance _strike_guidance;
 	orb_advert_t   _strike_mavlink_log_pub{nullptr}; ///< MAVLink status text for strike phase transitions
+	uORB::Publication<vehicle_command_s> _strike_cancel_pub{ORB_ID(vehicle_command)}; ///< ends a strike guidance gave up on
 	void control_strike();
+	void publish_strike_status(const hrt_abstime now, StrikeGuidance::State state);
+	uORB::Subscription _strike_target_sub{ORB_ID(strike_target)};          ///< IP/AHP geometry for strike_status
+	uORB::Publication<strike_status_s> _strike_status_pub{ORB_ID(strike_status)}; ///< phase + IP/AHP for the GCS
+	hrt_abstime _strike_status_last_pub{0};
+	uint8_t _strike_status_last_phase{UINT8_MAX};
 	float _strike_hold_altitude{NAN}; ///< [m] latched altitude while guidance is invalid
 	bool _was_strike_mode{false};     ///< edge-detects STRIKE entry/exit to reset guidance
 

@@ -34,6 +34,7 @@
 #include <gtest/gtest.h>
 #include "FeasibilityChecker.hpp"
 #include <lib/geo/geo.h>
+#include <uORB/topics/vtol_vehicle_status.h>
 
 
 // to run: make tests TESTFILTER=FeasibilityChecker
@@ -98,6 +99,15 @@ public:
 	{
 		vehicle_status_s status = {};
 		status.vehicle_type = vehicle_type;
+		orb_advert_t status_pub = orb_advertise(ORB_ID(vehicle_status), &status);
+		orb_publish(ORB_ID(vehicle_status), status_pub, &status);
+	}
+
+	void publishVtolStatus(int vehicle_type)
+	{
+		vehicle_status_s status = {};
+		status.vehicle_type = vehicle_type;
+		status.is_vtol = true;
 		orb_advert_t status_pub = orb_advertise(ORB_ID(vehicle_status), &status);
 		orb_publish(ORB_ID(vehicle_status), status_pub, &status);
 	}
@@ -483,4 +493,249 @@ TEST_F(FeasibilityCheckerTest, check_takeoff_land_requirements)
 	checker.paramsChanged();
 	checker.processNextItem(mission_item, 0, 1);
 	ASSERT_EQ(checker.someCheckFailed(), false);
+}
+
+// Runs a whole mission through the checker and reports whether any check failed.
+static bool strikeMissionFails(TestFeasibilityChecker &checker, mission_item_s *items, int count)
+{
+	for (int i = 0; i < count; i++) {
+		if (!checker.processNextItem(items[i], i, count)) {
+			return true;
+		}
+	}
+
+	return checker.someCheckFailed();
+}
+
+static mission_item_s strikeItem(float action = 0.f)
+{
+	mission_item_s item = {};
+	item.nav_cmd = NAV_CMD_STRIKE;
+	item.params[0] = action;
+	return item;
+}
+
+static mission_item_s vtolTransitionItem(int target_state)
+{
+	mission_item_s item = {};
+	item.nav_cmd = NAV_CMD_DO_VTOL_TRANSITION;
+	item.params[0] = (float)target_state;
+	return item;
+}
+
+TEST_F(FeasibilityCheckerTest, strike_vehicle_type)
+{
+	TestFeasibilityChecker checker;
+	mission_item_s mission[] = {strikeItem()};
+
+	checker.publishVehicleType(vehicle_status_s::VEHICLE_TYPE_FIXED_WING);
+	EXPECT_FALSE(strikeMissionFails(checker, mission, 1));
+
+	// striker only strikes in fixed-wing flight, so a multicopter mission can't use it
+	checker.publishVehicleType(vehicle_status_s::VEHICLE_TYPE_ROTARY_WING);
+	EXPECT_TRUE(strikeMissionFails(checker, mission, 1));
+}
+
+TEST_F(FeasibilityCheckerTest, strike_rejects_abort_action)
+{
+	TestFeasibilityChecker checker;
+	checker.publishVehicleType(vehicle_status_s::VEHICLE_TYPE_FIXED_WING);
+
+	// An Abort item would be treated as a Guided Abort (reposition + Hold)
+	mission_item_s mission[] = {strikeItem(1.f)};
+	EXPECT_TRUE(strikeMissionFails(checker, mission, 1));
+}
+
+TEST_F(FeasibilityCheckerTest, strike_vtol_order)
+{
+	TestFeasibilityChecker checker;
+	checker.publishLanded(true);
+
+	// Strike after the front-transition: fine
+	checker.publishVtolStatus(vehicle_status_s::VEHICLE_TYPE_ROTARY_WING);
+	mission_item_s after_fw[] = {vtolTransitionItem(vtol_vehicle_status_s::VEHICLE_VTOL_STATE_FW), strikeItem()};
+	EXPECT_FALSE(strikeMissionFails(checker, after_fw, 2));
+
+	// Strike while still in hover: rejected
+	checker.publishVtolStatus(vehicle_status_s::VEHICLE_TYPE_ROTARY_WING);
+	mission_item_s in_hover[] = {strikeItem()};
+	EXPECT_TRUE(strikeMissionFails(checker, in_hover, 1));
+
+	// Strike after transitioning back to multicopter: rejected
+	checker.publishVtolStatus(vehicle_status_s::VEHICLE_TYPE_ROTARY_WING);
+	mission_item_s after_back[] = {vtolTransitionItem(vtol_vehicle_status_s::VEHICLE_VTOL_STATE_FW),
+				       vtolTransitionItem(vtol_vehicle_status_s::VEHICLE_VTOL_STATE_MC),
+				       strikeItem()
+				      };
+	EXPECT_TRUE(strikeMissionFails(checker, after_back, 3));
+}
+
+TEST_F(FeasibilityCheckerTest, strike_vtol_transition_param)
+{
+	// QGC sends DO_VTOL_TRANSITION param1 as MAV_VTOL_STATE: 4 = FW, 3 = MC
+	TestFeasibilityChecker checker;
+	checker.publishLanded(true);
+
+	checker.publishVtolStatus(vehicle_status_s::VEHICLE_TYPE_ROTARY_WING);
+	mission_item_s to_fw[] = {vtolTransitionItem(4), strikeItem()};
+	EXPECT_FALSE(strikeMissionFails(checker, to_fw, 2));
+
+	checker.publishVtolStatus(vehicle_status_s::VEHICLE_TYPE_ROTARY_WING);
+	mission_item_s to_mc[] = {vtolTransitionItem(3), strikeItem()};
+	EXPECT_TRUE(strikeMissionFails(checker, to_mc, 2));
+}
+
+static mission_item_s waypointItem()
+{
+	mission_item_s item = {};
+	item.nav_cmd = NAV_CMD_WAYPOINT;
+	// Altitude matches STR_IP_ALT's default (100m AGL, home at 0 in these tests) and
+	// the position sits 1000m from the origin -- strikeItem() defaults its target to
+	// (0,0) -- so a waypoint immediately before a Strike item satisfies
+	// checkStrikeApproachGeometry() by default, and tests not specifically exercising
+	// that check don't need to care about it.
+	item.altitude = 100;
+	item.altitude_is_relative = true;
+	double lat_new, lon_new;
+	waypoint_from_heading_and_distance(0, 0, 0, 1000, &lat_new, &lon_new);
+	item.lat = lat_new;
+	item.lon = lon_new;
+	return item;
+}
+
+static void setTakeoffLandRequirement(TestFeasibilityChecker &checker, int32_t requirement)
+{
+	param_t param = param_handle(px4::params::MIS_TKO_LAND_REQ);
+	param_set(param, &requirement);
+	checker.paramsChanged();
+}
+
+TEST_F(FeasibilityCheckerTest, strike_one_way_needs_no_landing)
+{
+	TestFeasibilityChecker checker;
+	checker.publishLanded(false);
+	checker.publishHomePosition(0, 0, 0);
+	checker.publishVehicleType(vehicle_status_s::VEHICLE_TYPE_FIXED_WING);
+	setTakeoffLandRequirement(checker, 2); // fixed-wing default: landing required
+
+	// A plain mission still needs its landing
+	mission_item_s normal[] = {waypointItem()};
+	EXPECT_TRUE(strikeMissionFails(checker, normal, 1));
+
+	// A Strike with no recovery points ends at the target: no landing needed
+	mission_item_s one_way[] = {waypointItem(), strikeItem()};
+	EXPECT_FALSE(strikeMissionFails(checker, one_way, 2));
+
+	// "Both or neither" can't pair takeoff and landing on a one-way flight
+	setTakeoffLandRequirement(checker, 4);
+	EXPECT_FALSE(strikeMissionFails(checker, one_way, 2));
+
+	setTakeoffLandRequirement(checker, 0);
+}
+
+TEST_F(FeasibilityCheckerTest, strike_recovery_points_need_landing)
+{
+	TestFeasibilityChecker checker;
+	checker.publishLanded(false);
+	checker.publishHomePosition(0, 0, 0);
+	checker.publishVehicleType(vehicle_status_s::VEHICLE_TYPE_FIXED_WING);
+
+	// A waypoint after the Strike is a recovery point: the vehicle comes back, so it
+	// must land, even when MIS_TKO_LAND_REQ asks for nothing
+	setTakeoffLandRequirement(checker, 0);
+	mission_item_s with_recovery[] = {strikeItem(), waypointItem()};
+	EXPECT_TRUE(strikeMissionFails(checker, with_recovery, 2));
+
+	// Waypoints before the Strike are not recovery points
+	mission_item_s ingress_only[] = {waypointItem(), strikeItem()};
+	EXPECT_FALSE(strikeMissionFails(checker, ingress_only, 2));
+}
+
+TEST_F(FeasibilityCheckerTest, strike_recovery_points_max)
+{
+	TestFeasibilityChecker checker;
+	checker.publishLanded(false);
+	checker.publishHomePosition(0, 0, 0);
+	checker.publishVehicleType(vehicle_status_s::VEHICLE_TYPE_FIXED_WING);
+	setTakeoffLandRequirement(checker, 0);
+
+	// total_count is larger than the items fed, so the end-of-mission landing check
+	// doesn't run and only the recovery-point limit is exercised
+	const int total_count = 10;
+	mission_item_s strike = strikeItem();
+	mission_item_s waypoint = waypointItem();
+	int index = 0;
+
+	checker.processNextItem(strike, index++, total_count);
+
+	for (int i = 0; i < 3; i++) {
+		checker.processNextItem(waypoint, index++, total_count);
+	}
+
+	EXPECT_FALSE(checker.someCheckFailed());
+
+	// The 4th recovery point is one too many
+	checker.processNextItem(waypoint, index++, total_count);
+	EXPECT_TRUE(checker.someCheckFailed());
+
+	// A new Strike restarts the count: only waypoints after the last Strike are recovery points
+	index = 0;
+	checker.processNextItem(strike, index++, total_count); // index 0 resets the checker
+
+	for (int i = 0; i < 3; i++) {
+		checker.processNextItem(waypoint, index++, total_count);
+	}
+
+	checker.processNextItem(strike, index++, total_count);
+
+	for (int i = 0; i < 3; i++) {
+		checker.processNextItem(waypoint, index++, total_count);
+	}
+
+	EXPECT_FALSE(checker.someCheckFailed());
+}
+
+TEST_F(FeasibilityCheckerTest, strike_approach_altitude_mismatch_rejected)
+{
+	// INGRESS flies a straight line to the IP and no longer orbits to fix
+	// altitude, so the waypoint before a Strike item must already be close to
+	// STR_IP_ALT above home.
+	TestFeasibilityChecker checker;
+	checker.publishLanded(false);
+	checker.publishHomePosition(0, 0, 0);
+	checker.publishVehicleType(vehicle_status_s::VEHICLE_TYPE_FIXED_WING);
+
+	mission_item_s good_approach = waypointItem(); // altitude=100, matches STR_IP_ALT default
+	mission_item_s mission_ok[] = {good_approach, strikeItem()};
+	EXPECT_FALSE(strikeMissionFails(checker, mission_ok, 2));
+
+	// 60m off STR_IP_ALT's default (100m), well past the tolerance
+	mission_item_s bad_approach = good_approach;
+	bad_approach.altitude = 40;
+	mission_item_s mission_bad[] = {bad_approach, strikeItem()};
+	EXPECT_TRUE(strikeMissionFails(checker, mission_bad, 2));
+}
+
+TEST_F(FeasibilityCheckerTest, strike_approach_too_close_rejected)
+{
+	// The IP/AHP geometry (x_kinematic + STR_ALIGN_DIST) needs room to fit
+	// between the waypoint before Strike and the target.
+	TestFeasibilityChecker checker;
+	checker.publishLanded(false);
+	checker.publishHomePosition(0, 0, 0);
+	checker.publishVehicleType(vehicle_status_s::VEHICLE_TYPE_FIXED_WING);
+
+	mission_item_s far_approach = waypointItem(); // 1000m from the (0,0) target, well past the ~320m default minimum
+	mission_item_s mission_ok[] = {far_approach, strikeItem()};
+	EXPECT_FALSE(strikeMissionFails(checker, mission_ok, 2));
+
+	// Right altitude, but only 50m from the target -- far short of the
+	// default minimum standoff (x_kinematic + STR_ALIGN_DIST, ~320m)
+	mission_item_s close_approach = far_approach;
+	double lat_new, lon_new;
+	waypoint_from_heading_and_distance(0, 0, 0, 50, &lat_new, &lon_new);
+	close_approach.lat = lat_new;
+	close_approach.lon = lon_new;
+	mission_item_s mission_bad[] = {close_approach, strikeItem()};
+	EXPECT_TRUE(strikeMissionFails(checker, mission_bad, 2));
 }

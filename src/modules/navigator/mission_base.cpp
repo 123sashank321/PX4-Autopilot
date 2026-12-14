@@ -211,6 +211,19 @@ MissionBase::on_activation()
 
 	update_mission();
 
+	// A strike item is issued the moment it becomes current, and the resulting
+	// switch to NAVIGATION_STATE_STRIKE normally deactivates the mission before
+	// the next cycle marks the item complete. Resuming on it would issue it
+	// again and strike the same target again, so move past it. Clearing the
+	// inactivation index also skips the camera "resume at the previous position
+	// item" logic below, which would lead straight back through this item.
+	if (_inactivation_index >= 0 && _inactivation_index == _mission.current_seq
+	    && _mission_type == MissionType::MISSION_TYPE_MISSION
+	    && loadCurrentMissionItem() && _mission_item.nav_cmd == NAV_CMD_STRIKE) {
+		advance_mission();
+		_inactivation_index = -1;
+	}
+
 	// reset the cache and fill it with the items up to the previous item. The cache contains
 	// commands that are valid for the whole mission, not just a single waypoint.
 	if (_mission.current_seq > 0) {

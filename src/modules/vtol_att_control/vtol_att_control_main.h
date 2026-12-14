@@ -146,6 +146,7 @@ public:
 
 	float get_home_position_z() { return _home_position_z; }
 	float get_calibrated_airspeed() { return _calibrated_airspeed; }
+	uint8_t get_nav_state() const { return _vehicle_status.nav_state; }
 
 private:
 	void Run() override;
