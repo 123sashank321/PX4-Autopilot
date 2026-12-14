@@ -94,21 +94,6 @@ PARAM_DEFINE_FLOAT(STR_ALIGN_DIST, 80.0f);
 PARAM_DEFINE_FLOAT(STR_CRUISE_SPD, 15.0f);
 
 /**
- * Strike IP Reference Radius
- *
- * Reference radius sent to QGC for the IP map circle display. No longer
- * controls an orbit — INGRESS flies straight through the IP into ALIGNMENT.
- *
- * @unit m
- * @min 20
- * @max 500
- * @decimal 0
- * @increment 10
- * @group Striker
- */
-PARAM_DEFINE_FLOAT(STR_LOITER_RAD, 80.0f);
-
-/**
  * Strike Terminal Dive Never-Exceed Speed
  *
  * Airspeed ceiling used ONLY during the TERMINAL dive's overspeed protection
@@ -213,4 +198,4 @@ PARAM_DEFINE_FLOAT(STR_DIVE_THR, 0.80f);
  * @value 2 Terminate
  * @group Striker
  */
-PARAM_DEFINE_INT32(STR_MISS_ACT, 1);
+PARAM_DEFINE_INT32(STR_MISS_ACT, 0);

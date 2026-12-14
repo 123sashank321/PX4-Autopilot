@@ -37,13 +37,11 @@
 
 #include <uORB/topics/strike_status.h>
 
-// Sends strike guidance progress (phase, Initial Point, Attack Heading Point, IP orbit
-// radius) as a group of NAMED_VALUE_INT messages. Lat/lon go out as degE7 so no precision
-// is lost:
+// Sends strike guidance progress (phase, Initial Point, Attack Heading Point) as a group
+// of NAMED_VALUE_INT messages. Lat/lon go out as degE7 so no precision is lost:
 //   STR_PHASE   phase (strike_status_s::PHASE_*)
 //   STR_IP_LAT  STR_IP_LON   Initial Point [degE7]
 //   STR_AH_LAT  STR_AH_LON   Attack Heading Point [degE7]
-//   STR_IP_RAD  IP holding-orbit radius [dm]
 class MavlinkStreamStrikeStatus : public MavlinkStream
 {
 public:
@@ -63,7 +61,7 @@ public:
 private:
 	explicit MavlinkStreamStrikeStatus(Mavlink *mavlink) : MavlinkStream(mavlink) {}
 
-	static constexpr unsigned NUM_VALUES = 6;
+	static constexpr unsigned NUM_VALUES = 5;
 
 	uORB::Subscription _strike_status_sub{ORB_ID(strike_status)};
 
@@ -88,7 +86,6 @@ private:
 			send_value(t, "STR_IP_LON", static_cast<int32_t>(round(status.ip_lon * 1e7)));
 			send_value(t, "STR_AH_LAT", static_cast<int32_t>(round(status.ahp_lat * 1e7)));
 			send_value(t, "STR_AH_LON", static_cast<int32_t>(round(status.ahp_lon * 1e7)));
-			send_value(t, "STR_IP_RAD", static_cast<int32_t>(round(status.ip_orbit_radius_m * 10.f)));
 			return true;
 		}
 

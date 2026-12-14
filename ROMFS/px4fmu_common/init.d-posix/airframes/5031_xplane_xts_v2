@@ -97,7 +97,9 @@ param set-default FW_R_LIM 35
 param set-default STR_CRUISE_SPD 24.0
 param set-default STR_DIVE_VNE 45.0
 param set-default STR_DIVE_THR 0.75
-param set-default STR_ALIGN_DIST 100.0
+param set-default STR_ALIGN_DIST 150.0
+param set-default STR_MISS_ACT 0
+param set-default STR_IP_ALT 1000.0
 
 # Throttle, measured in X-Plane (output/x13): thrust is linear, 73.1 N per motor at 1.0, hover 31.9 N = 0.43.
 # Level flight at 24.0 m/s took 0.087.

@@ -2898,7 +2898,6 @@ FixedWingModeManager::publish_strike_status(const hrt_abstime now, StrikeGuidanc
 	status.phase = phase;
 	_global_local_proj_ref.reproject(target.ip_x, target.ip_y, status.ip_lat, status.ip_lon);
 	_global_local_proj_ref.reproject(target.ahp_x, target.ahp_y, status.ahp_lat, status.ahp_lon);
-	status.ip_orbit_radius_m = target.loiter_radius;
 	_strike_status_pub.publish(status);
 
 	_strike_status_last_pub = now;

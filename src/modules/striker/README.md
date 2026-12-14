@@ -112,7 +112,6 @@ skip Strike items, so an RTL can never strike on the way home.
 | `ahp_x`, `ahp_y`, `ahp_z`| float  | Attack Heading Point NED (TERMINAL transition trigger)            |
 | `x_kinematic`            | float  | Horizontal dive reach [m] — TERMINAL transition threshold         |
 | `cruise_speed`           | float  | Snapshotted `STR_CRUISE_SPD` [m/s]                                |
-| `loiter_radius`          | float  | Snapshotted `STR_LOITER_RAD` [m]                                  |
 | `dive_vne`               | float  | Snapshotted `STR_DIVE_VNE` [m/s] — TERMINAL-only overspeed ceiling, separate from cruise `FW_AIRSPD_MAX` |
 | `dive_pitch_lim`         | float  | Snapshotted `STR_DIVE_PITCH` [rad] — TERMINAL-only nose-down pitch magnitude, separate from cruise `FW_P_LIM_MIN` |
 | `miss_action`            | uint8  | Snapshotted `STR_MISS_ACT`                                        |
@@ -131,7 +130,6 @@ skip Strike items, so an RTL can never strike on the way home.
 | `STR_DIVE_ANG`   | —       | Terminal dive angle, sets `x_kinematic`                          |
 | `STR_ALIGN_DIST` | 80 m    | Direct standoff distance for the ALIGNMENT leg (IP sits `x_kinematic + STR_ALIGN_DIST` from the target) |
 | `STR_CRUISE_SPD` | 15 m/s  | Commanded EAS during INGRESS and ALIGNMENT                      |
-| `STR_LOITER_RAD` | 80 m    | IP reference radius (sent to QGC for the map circle display)     |
 | `STR_DIVE_VNE`   | 35 m/s  | TERMINAL dive-only overspeed ceiling — **not** `FW_AIRSPD_MAX` (cruise); must be tuned to the airframe's actual dive VNE, since a full-throttle TERMINAL dive is expected to exceed cruise airspeed |
 | `STR_DIVE_PITCH` | 60 deg | Steepest nose-down pitch the TERMINAL dive may command — **not** `FW_P_LIM_MIN` (cruise, e.g. -15 deg on the stock advanced_plane airframes); must be validated by real bench/flight test on this specific airframe, not just raised |
 | `STR_DIVE_THR`   | 0.80    | Throttle setpoint during TERMINAL dive (0.0–1.0) — values below 1.0 (e.g. 0.7–0.8) preserve motor control headroom for differential-thrust airframes (quadtailsitter) |

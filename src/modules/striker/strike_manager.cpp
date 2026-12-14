@@ -442,7 +442,6 @@ void StrikeManager::compute_geometry(const matrix::Vector3f &target_ned,
 	// actually commanded in INGRESS/ALIGNMENT (see StrikeGuidance) — it no
 	// longer feeds into x_buffer above, which is STR_ALIGN_DIST directly.
 	msg.cruise_speed  = cruise_spd;
-	msg.loiter_radius = _param_str_loiter_rad.get();
 	msg.dive_vne       = _param_str_dive_vne.get();
 	msg.dive_pitch_lim = math::radians(_param_str_dive_pitch_lim.get());
 	msg.dive_throttle  = math::constrain(_param_str_dive_thr.get(), 0.0f, 1.0f);

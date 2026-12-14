@@ -178,7 +178,6 @@ private:
 		(ParamFloat<px4::params::STR_DIVE_ANG>)    _param_str_dive_ang,
 		(ParamFloat<px4::params::STR_ALIGN_DIST>)  _param_str_align_dist,
 		(ParamFloat<px4::params::STR_CRUISE_SPD>)  _param_str_cruise_spd,
-		(ParamFloat<px4::params::STR_LOITER_RAD>)  _param_str_loiter_rad,
 		(ParamFloat<px4::params::STR_DIVE_VNE>)    _param_str_dive_vne,
 		(ParamFloat<px4::params::STR_DIVE_PITCH>) _param_str_dive_pitch_lim,
 		(ParamFloat<px4::params::STR_DIVE_THR>)   _param_str_dive_thr,

@@ -404,15 +404,29 @@ StrikeGuidance::compute(hrt_abstime now,
 						  ? -target.dive_pitch_lim : pitch_lim_min_rad;
 			const float pitch_upper = pitch_lim_max_rad;
 
-			// ── Vertical guidance: Closed-Loop Flight Path Angle (FPA) control ──
-			const float gamma_cmd    = atan2f(-R(2), R2d_mag);
+			// ── Vertical guidance: Vertical Proportional Navigation + FPA loop ───
+			const float lambda_elev = atan2f(-R(2), R2d_mag);
+
+			if (!_terminal_init) {
+				_terminal_init      = true;
+				_terminal_lambda0   = lambda_elev;
+				_fpa_integrator     = 0.f;
+				_last_terminal_time = now;
+			}
+
+			const float dt = (_last_terminal_time > 0)
+					 ? math::constrain((now - _last_terminal_time) * 1e-6f, 0.001f, 0.1f)
+					 : 0.f;
+			_last_terminal_time = now;
+
+			const float gamma_cmd    = constrain(_terminal_lambda0 + PN_GAIN_VERTICAL * (lambda_elev - _terminal_lambda0),
+							     pitch_lower, pitch_upper);
 			const float gamma_actual = atan2f(-vel(2), math::max(vel2d.norm(), 1.0f));
 			const float fpa_error    = gamma_cmd - gamma_actual;
-			static constexpr float K_FPA = 2.0f;
 
 			// ── Terminal lock zone (1/R singularity protection) ────────────────
-			// Freeze lateral accel & pitch in the final fraction of a second so
-			// 1/R^2 in omega2d and atan2(-Rz, Rh) don't spike right over target.
+			// Freeze lateral accel, pitch & integrator in the final fraction of a second
+			// so 1/R^2 in omega2d and atan2(-Rz, Rh) don't spike right over target.
 			const float V_closing = vel.dot(R) / R_mag;
 
 			if (!_terminal_locked
@@ -421,11 +435,27 @@ StrikeGuidance::compute(hrt_abstime now,
 				_terminal_locked = true;
 			}
 
-			const float a_lat_cmd = (_terminal_locked && PX4_ISFINITE(_held_output.pitch_direct))
-						? _held_output.lateral_acceleration : a_lateral;
-			const float pitch = (_terminal_locked && PX4_ISFINITE(_held_output.pitch_direct))
-					    ? _held_output.pitch_direct
-					    : constrain(gamma_cmd + K_FPA * fpa_error, pitch_lower, pitch_upper);
+			float a_lat_cmd = a_lateral;
+			float pitch     = _held_output.pitch_direct;
+
+			if (_terminal_locked && PX4_ISFINITE(_held_output.pitch_direct)) {
+				a_lat_cmd = _held_output.lateral_acceleration;
+				pitch     = _held_output.pitch_direct;
+
+			} else {
+				const float pitch_unsat = gamma_cmd + K_FPA * fpa_error + _fpa_integrator;
+				const bool  sat_low     = (pitch_unsat <= pitch_lower) && (fpa_error < 0.f);
+				const bool  sat_high    = (pitch_unsat >= pitch_upper) && (fpa_error > 0.f);
+				const bool  transient_ok = (fabsf(fpa_error) < FPA_INT_ERR_GATE_RAD)
+							   || ((now - _terminal_entry_time) > 1000000ULL);
+
+				if (transient_ok && !sat_low && !sat_high && (dt > 0.f)) {
+					_fpa_integrator = constrain(_fpa_integrator + KI_FPA * fpa_error * dt,
+								    -FPA_INT_MAX_RAD, FPA_INT_MAX_RAD);
+				}
+
+				pitch = constrain(gamma_cmd + K_FPA * fpa_error + _fpa_integrator, pitch_lower, pitch_upper);
+			}
 
 			// Course = NAN bypasses NPFG; pitch_direct + throttle_direct bypass TECS
 			out.course              = NAN;
@@ -569,8 +599,12 @@ void StrikeGuidance::reset()
 	_reset_detected_time = 0;
 	_held_output = Output{};
 	_terminal_entry_time = 0;
+	_last_terminal_time = 0;
 	_cpa_3d = NAN;
 	_cpa_horizontal = NAN;
+	_terminal_init = false;
+	_terminal_lambda0 = 0.f;
+	_fpa_integrator = 0.f;
 	_terminal_locked = false;
 	_terminated = false;
 }

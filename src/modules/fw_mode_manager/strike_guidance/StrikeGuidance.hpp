@@ -146,7 +146,12 @@ private:
 	// pitch/lateral_acceleration directly, so nothing downstream re-clamps
 	// them to the airframe's configured limits — this library must respect
 	// them itself.
-	static constexpr float PN_GAIN         = 4.0f;  ///< Navigation constant N
+	static constexpr float PN_GAIN         = 4.0f;  ///< Lateral navigation constant N
+	static constexpr float PN_GAIN_VERTICAL = 3.0f; ///< Vertical navigation constant N_v
+	static constexpr float K_FPA           = 2.0f;  ///< FPA proportional gain
+	static constexpr float KI_FPA          = 0.4f;  ///< [rad/(rad*s)] FPA integral gain for high-speed lift trim
+	static constexpr float FPA_INT_MAX_RAD = 0.21f; ///< [rad] (~12 deg) anti-windup clamp on FPA integrator
+	static constexpr float FPA_INT_ERR_GATE_RAD = 0.175f; ///< [rad] (~10 deg) freeze integrator during initial pull-over
 	static constexpr float STRIKE_THROTTLE = 1.0f;  ///< Full throttle during APN dive
 
 	// ── Ingress / Alignment thresholds ──────────────────────────────────────
@@ -231,8 +236,12 @@ private:
 	// why RECOVERY was entered. Reported once in reset(). NAN = no TERMINAL
 	// entry happened this attempt, nothing to report.
 	hrt_abstime _terminal_entry_time{0};
+	hrt_abstime _last_terminal_time{0};
 	float       _cpa_3d{NAN};         ///< [m] minimum 3D distance to target seen in TERMINAL
 	float       _cpa_horizontal{NAN}; ///< [m] horizontal distance at that same instant
+	bool        _terminal_init{false};
+	float       _terminal_lambda0{0.f};  ///< [rad] initial vertical LOS angle at TERMINAL entry
+	float       _fpa_integrator{0.f};    ///< [rad] bounded FPA integral trim
 	bool        _terminal_locked{false}; ///< true once inside 1/R lock zone; freezes lateral/pitch commands
 	bool        _terminated{false};      ///< true once MISS_ACTION_TERMINATE has fired for this attempt
 

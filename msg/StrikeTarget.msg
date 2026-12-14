@@ -17,7 +17,6 @@ float32 x_kinematic     # Horizontal reach of terminal dive [m] — TERMINAL tra
 # Flight-profile parameters, snapshotted from STR_* at designation time so the
 # guidance flies the same numbers the IP/AHP geometry was computed with.
 float32 cruise_speed    # [m/s] commanded EAS during INGRESS/ALIGNMENT (STR_CRUISE_SPD)
-float32 loiter_radius   # [m] IP reference radius for GCS display (STR_LOITER_RAD)
 float32 dive_vne        # [m/s] TERMINAL dive-only overspeed threshold, separate from cruise FW_AIRSPD_MAX (STR_DIVE_VNE)
 float32 dive_pitch_lim  # [rad] TERMINAL dive-only nose-down pitch magnitude, separate from cruise FW_P_LIM_MIN (STR_DIVE_PITCH)
 float32 dive_throttle   # [0..1] TERMINAL dive throttle setpoint (STR_DIVE_THR)

@@ -14,5 +14,3 @@ float64 ip_lat          # Initial Point latitude [deg]
 float64 ip_lon          # Initial Point longitude [deg]
 float64 ahp_lat         # Attack Heading Point latitude [deg]
 float64 ahp_lon         # Attack Heading Point longitude [deg]
-
-float32 ip_orbit_radius_m   # IP holding-orbit radius [m] (StrikeTarget.loiter_radius), 0 = not yet known

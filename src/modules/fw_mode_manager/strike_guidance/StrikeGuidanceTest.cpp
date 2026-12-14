@@ -101,7 +101,6 @@ public:
 		target.ahp_z = -100.f;
 		target.x_kinematic = 100.f;
 		target.cruise_speed = 15.f;
-		target.loiter_radius = 80.f;
 		target.dive_vne = dive_vne;
 		target.dive_pitch_lim = dive_pitch_lim;
 		target.dive_throttle = dive_throttle;
@@ -343,7 +342,6 @@ TEST_F(StrikeGuidanceTest, RecoveryUsesTargetElevationWhenNoRangefinder)
 	target.ahp_z = -320.f;
 	target.x_kinematic = 100.f;
 	target.cruise_speed = 15.f;
-	target.loiter_radius = 80.f;
 	_target_pub.publish(target);
 
 	hrt_abstime t = START_TIME;
