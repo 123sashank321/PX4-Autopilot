@@ -39,6 +39,8 @@
 
 #include "ActuatorEffectivenessTailsitterVTOL.hpp"
 
+#include <mathlib/mathlib.h>
+
 using namespace matrix;
 
 ActuatorEffectivenessTailsitterVTOL::ActuatorEffectivenessTailsitterVTOL(ModuleParams *parent)
@@ -50,15 +52,31 @@ bool
 ActuatorEffectivenessTailsitterVTOL::getEffectivenessMatrix(Configuration &configuration,
 		EffectivenessUpdateReason external_update)
 {
-	if (external_update == EffectivenessUpdateReason::NO_EXTERNAL_UPDATE) {
+	if (external_update == EffectivenessUpdateReason::NO_EXTERNAL_UPDATE && !_fw_motors_updated) {
 		return false;
 	}
 
+	_fw_motors_updated = false;
+	updateMotorMasks();
+
 	// MC motors
 	configuration.selected_matrix = 0;
-	// enable MC yaw control if more than 3 rotors
-	_mc_rotors.enableYawByDifferentialThrust(_mc_rotors.geometry().num_rotors > 3);
+	const int active_rotors = _mc_rotors.geometry().num_rotors - math::countSetBits(_stopped_motors_mask);
+	// enable MC yaw control if more than 3 active rotors
+	_mc_rotors.enableYawByDifferentialThrust(active_rotors > 3);
 	const bool mc_rotors_added_successfully = _mc_rotors.addActuators(configuration);
+
+	if (_stopped_motors_mask != 0) {
+		ActuatorEffectiveness::EffectivenessMatrix &matrix = configuration.effectiveness_matrices[0];
+
+		for (int i = 0; i < _mc_rotors.geometry().num_rotors && i < NUM_ACTUATORS; ++i) {
+			if (_stopped_motors_mask & (1u << i)) {
+				for (int axis = 0; axis < NUM_AXES; ++axis) {
+					matrix(axis, i) = 0.f;
+				}
+			}
+		}
+	}
 
 	// Control Surfaces
 	configuration.selected_matrix = 1;
@@ -96,18 +114,14 @@ void ActuatorEffectivenessTailsitterVTOL::updateSetpoint(const matrix::Vector<fl
 	}
 }
 
-void ActuatorEffectivenessTailsitterVTOL::setFlightPhase(const FlightPhase &flight_phase)
+void ActuatorEffectivenessTailsitterVTOL::updateMotorMasks()
 {
-	if (_flight_phase == flight_phase) {
-		return;
-	}
+	const uint32_t fw_disabled_mask = static_cast<uint32_t>(_param_ca_ts_fw_m_off.get()) & _mc_rotors.getMotors();
 
-	ActuatorEffectiveness::setFlightPhase(flight_phase);
-
-	// update stopped motors
-	switch (flight_phase) {
+	switch (_flight_phase) {
 	case FlightPhase::FORWARD_FLIGHT:
-		_forwards_motors_mask = _mc_rotors.getUpwardsMotors(); // allocation frame they stay upwards
+		_stopped_motors_mask = fw_disabled_mask;
+		_forwards_motors_mask = _mc_rotors.getUpwardsMotors() & ~_stopped_motors_mask; // allocation frame they stay upwards
 		break;
 
 	case FlightPhase::HOVER_FLIGHT:
@@ -116,5 +130,21 @@ void ActuatorEffectivenessTailsitterVTOL::setFlightPhase(const FlightPhase &flig
 		_forwards_motors_mask = 0;
 		_stopped_motors_mask = 0;
 		break;
+	}
+}
+
+void ActuatorEffectivenessTailsitterVTOL::setFlightPhase(const FlightPhase &flight_phase)
+{
+	if (_flight_phase == flight_phase) {
+		return;
+	}
+
+	ActuatorEffectiveness::setFlightPhase(flight_phase);
+
+	const uint32_t prev_stopped_motors = _stopped_motors_mask;
+	updateMotorMasks();
+
+	if (_stopped_motors_mask != prev_stopped_motors) {
+		_fw_motors_updated = true;
 	}
 }

@@ -81,13 +81,20 @@ public:
 	const char *name() const override { return "VTOL Tailsitter"; }
 
 protected:
+	void updateMotorMasks();
+
 	ActuatorEffectivenessRotors _mc_rotors;
 	ActuatorEffectivenessControlSurfaces _control_surfaces;
 
 	uint32_t _forwards_motors_mask{};
+	bool _fw_motors_updated{false};
 
 	int _first_control_surface_idx{0}; ///< applies to matrix 1
 
 	uORB::Subscription _flaps_setpoint_sub{ORB_ID(flaps_setpoint)};
 	uORB::Subscription _spoilers_setpoint_sub{ORB_ID(spoilers_setpoint)};
+
+	DEFINE_PARAMETERS(
+		(ParamInt<px4::params::CA_TS_FW_M_OFF>) _param_ca_ts_fw_m_off
+	)
 };

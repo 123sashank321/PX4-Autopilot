@@ -69,6 +69,28 @@ parameters:
                 10: Motor 11
                 11: Motor 12
             default: 0
+        CA_TS_FW_M_OFF:
+            description:
+                short: Tailsitter motors disabled in fixed-wing flight
+                long: |
+                  Bitmask of motors to stop and remove from control allocation during fixed-wing (forward) flight
+                  for Tailsitter VTOLs. All motors remain active during hover and transitions.
+                  Ensure the remaining active motors are symmetric and counter-rotating.
+            type: bitmask
+            bit:
+                0: Motor 1
+                1: Motor 2
+                2: Motor 3
+                3: Motor 4
+                4: Motor 5
+                5: Motor 6
+                6: Motor 7
+                7: Motor 8
+                8: Motor 9
+                9: Motor 10
+                10: Motor 11
+                11: Motor 12
+            default: 0
         CA_R${i}_SLEW:
             description:
                 short: Motor ${i} slew rate limit
