@@ -45,7 +45,8 @@ if(CONFIG_MODULES_SIMULATION_PWM_OUT_SIM)
 		# [1000, 1999] Simulation setups
 		1001_rc_quad_x.hil
 		1002_standard_vtol.hil
-		1003_gz_quadtailsitter.hil
+		1003_xts.hil
+		1004_gz_quadtailsitter.hil
 		1100_rc_quad_x_sih.hil
 		1101_rc_plane_sih.hil
 		1102_tailsitter_duo_sih.hil
@@ -138,6 +139,7 @@ if(CONFIG_MODULES_VTOL_ATT_CONTROL)
 		13100_generic_vtol_tiltrotor
 		13030_generic_vtol_quad_tiltrotor
 		13200_generic_vtol_tailsitter
+		13201_xts
 	)
 endif()
 
